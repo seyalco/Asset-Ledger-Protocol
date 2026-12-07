@@ -1,0 +1,1335 @@
+#!/usr/bin/env python3
+"""
+git-alp — Asset Ledger Protocol (ALP) CLI
+
+A lightweight, secure, Git-native asset ledger manager that tracks large
+binary design assets via text ledgers in `design-log/` and external cloud
+storage via `rclone`, eliminating Git LFS bloat.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import datetime
+import getpass
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+
+VERSION = "1.0.0"
+DEFAULT_LOG_DIR = "design-log"
+DEFAULT_MAX_BACKUPS = 3
+DEFAULT_ALLOWED_ACTORS = "github-actions[bot]"
+DOWNLOADED_ASSETS_DIR = "Downloaded_Assets"
+PROJECT_CONFIG_NAME = ".alpconfig"
+SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+VERSION_HEADER_RE = re.compile(r"^\[VERSION:\s*(\d+)\]\s*$")
+
+LOG_HEADER_BANNER = (
+    "# ==============================================================================\n"
+    "# ASSET LEDGER PROTOCOL (ALP) - ASSET LOG\n"
+    "# =============================================================================="
+)
+LOG_HISTORY_BANNER = (
+    "# ==============================================================================\n"
+    "# VERSION HISTORY\n"
+    "# =============================================================================="
+)
+
+
+class ALPError(Exception):
+    """Domain error raised for validation, security, or execution failures."""
+
+
+@dataclasses.dataclass
+class VersionEntry:
+    """Represents a single [VERSION: N] block in an ALP .log file."""
+
+    version: int
+    date: str
+    author: str
+    raw_sha256: str
+    export_sha256: str
+    raw_url: str
+    export_url: str
+    note: str
+
+
+@dataclasses.dataclass
+class AssetLog:
+    """Parsed representation of a design-log/*.log file."""
+
+    path: Path
+    target_raw_path: str
+    target_export_path: str
+    last_approver: str
+    versions: List[VersionEntry]
+
+    @property
+    def latest(self) -> Optional[VersionEntry]:
+        if not self.versions:
+            return None
+        return max(self.versions, key=lambda v: v.version)
+
+
+# ---------------------------------------------------------------------------
+# Filesystem, Git, and Security Helpers
+# ---------------------------------------------------------------------------
+
+
+def find_repo_root(start: Optional[Path] = None) -> Path:
+    """Return the Git repository root or nearest ancestor with .alpconfig/design-log."""
+    cur = (start or Path.cwd()).resolve()
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=str(cur),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return Path(res.stdout.strip()).resolve()
+    except FileNotFoundError:
+        pass
+
+    for candidate in [cur, *cur.parents]:
+        if (candidate / PROJECT_CONFIG_NAME).exists() or (candidate / DEFAULT_LOG_DIR).is_dir():
+            return candidate
+    return cur
+
+
+def validate_safe_rel_path(rel_path: str, base_dir: Path, label: str = "path") -> Path:
+    """
+    Validate that `rel_path` is a safe relative path and resolves strictly inside `base_dir`.
+    Blocks absolute paths, Windows drive prefixes, backslashes, '..', and escaping symlinks.
+    """
+    if not rel_path or rel_path.strip() in {"", ".", "..", "NONE"}:
+        raise ALPError(f"Security error: invalid empty or reserved {label}: {rel_path!r}")
+    if "\x00" in rel_path or "\\" in rel_path:
+        raise ALPError(f"Security error: forbidden character in {label}: {rel_path!r}")
+    if rel_path.startswith("/") or re.match(r"^[A-Za-z]:", rel_path):
+        raise ALPError(f"Security error: absolute {label} is not allowed: {rel_path!r}")
+
+    parts = [p for p in rel_path.split("/") if p != ""]
+    if not parts or any(p in {".", ".."} for p in parts):
+        raise ALPError(f"Security error: path traversal detected in {label}: {rel_path!r}")
+
+    base_resolved = base_dir.resolve()
+    # Check any existing intermediate path components for symlinks escaping base_dir
+    probe = base_dir
+    for part in parts[:-1]:
+        probe = probe / part
+        if probe.is_symlink():
+            target = probe.resolve()
+            try:
+                target.relative_to(base_resolved)
+            except ValueError as exc:
+                raise ALPError(
+                    f"Security error: symlink escapes base directory in {label}: {rel_path!r}"
+                ) from exc
+
+    dest = (base_resolved / Path(*parts)).resolve()
+    try:
+        dest.relative_to(base_resolved)
+    except ValueError as exc:
+        raise ALPError(
+            f"Security error: {label} escapes target root ({base_resolved}): {rel_path!r}"
+        ) from exc
+    if dest == base_resolved:
+        raise ALPError(f"Security error: {label} cannot refer to root directory itself.")
+    return dest
+
+
+def validate_sha256_format(digest: str, label: str = "SHA256") -> str:
+    """Ensure a digest is a 64-character hexadecimal SHA-256 string."""
+    cleaned = digest.strip().lower()
+    if not SHA256_RE.match(cleaned):
+        raise ALPError(f"Invalid {label} format: {digest!r}")
+    return cleaned
+
+
+def compute_sha256(file_path: Path) -> str:
+    """Compute lowercase hexadecimal SHA-256 checksum for a local file."""
+    h = hashlib.sha256()
+    with file_path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def verify_sha256_or_purge(file_path: Path, expected_sha: str, label: str = "file") -> str:
+    """
+    Verify file_path against expected_sha.
+    Immediately deletes file_path on mismatch and raises ALPError.
+    """
+    expected = validate_sha256_format(expected_sha, label=f"{label} expected SHA256")
+    actual = compute_sha256(file_path)
+    if actual != expected:
+        try:
+            file_path.unlink(missing_ok=True)
+        finally:
+            raise ALPError(
+                f"SECURITY ALERT: SHA-256 mismatch for {label} ({file_path.name})!\n"
+                f"  Expected: {expected}\n"
+                f"  Actual:   {actual}\n"
+                f"  Action:   Downloaded file was immediately deleted."
+            )
+    return actual
+
+
+def run_git(args: List[str], cwd: Optional[Path] = None) -> subprocess.CompletedProcess[str]:
+    """Run a git command safely without a shell."""
+    try:
+        return subprocess.run(
+            ["git", *args],
+            cwd=str(cwd) if cwd else None,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise ALPError("`git` executable not found in PATH.") from exc
+
+
+def get_git_config_value(key: str, cwd: Optional[Path] = None) -> str:
+    res = run_git(["config", "--get", key], cwd=cwd)
+    return res.stdout.strip() if res.returncode == 0 else ""
+
+
+def detect_author(user_cfg: Dict[str, str], repo_root: Path) -> str:
+    """Detect contributor identity from ~/.alp/config and git config."""
+    gh_user = user_cfg.get("GITHUB_USERNAME", "").strip()
+    git_name = get_git_config_value("user.name", repo_root)
+    git_email = get_git_config_value("user.email", repo_root)
+
+    if gh_user:
+        handle = gh_user if gh_user.startswith("@") else f"@{gh_user}"
+        return f"{handle} ({git_name})" if git_name else handle
+    if git_name and git_email:
+        return f"{git_name} <{git_email}>"
+    if git_name:
+        return git_name
+    return os.environ.get("USER") or "unknown"
+
+
+def detect_actor(user_cfg: Dict[str, str], repo_root: Path, explicit: Optional[str] = None) -> str:
+    """Detect current actor identity for approval/update authorization."""
+    if explicit:
+        return explicit.strip()
+    if os.environ.get("GITHUB_ACTOR"):
+        return os.environ["GITHUB_ACTOR"].strip()
+    if user_cfg.get("GITHUB_USERNAME"):
+        return user_cfg["GITHUB_USERNAME"].strip()
+    git_name = get_git_config_value("user.name", repo_root)
+    return git_name or os.environ.get("USER") or "unknown"
+
+
+def normalize_actor_token(actor: str) -> str:
+    return actor.strip().lstrip("@").lower()
+
+
+# ---------------------------------------------------------------------------
+# Configuration Handling (.alpconfig & ~/.alp/config)
+# ---------------------------------------------------------------------------
+
+
+def parse_kv_file(path: Path) -> Dict[str, str]:
+    """Safely parse a KEY=VALUE config file without executing shell code."""
+    data: Dict[str, str] = {}
+    if not path.is_file():
+        return data
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        key = k.strip()
+        val = v.strip()
+        if (val.startswith('"') and val.endswith('"')) or (
+            val.startswith("'") and val.endswith("'")
+        ):
+            val = val[1:-1]
+        data[key] = val
+    return data
+
+
+def write_kv_file(path: Path, header: str, values: Dict[str, str], mode: Optional[int] = None) -> None:
+    lines = [header.rstrip(), ""]
+    for k, v in values.items():
+        clean_v = str(v).replace("\n", " ").strip()
+        lines.append(f"{k}={clean_v}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if mode is not None:
+        os.chmod(path, mode)
+
+
+def load_project_config(repo_root: Path) -> Dict[str, str]:
+    defaults = {
+        "DESIGN_LOG_DIR": DEFAULT_LOG_DIR,
+        "MAX_BACKUPS": str(DEFAULT_MAX_BACKUPS),
+        "ALLOWED_ACTORS": DEFAULT_ALLOWED_ACTORS,
+        "RAW_REMOTE": "dropbox:alp-vault/raw",
+        "EXPORT_REMOTE": "s3:alp-assets/exported",
+        "DEFAULT_PERSONAL_REMOTE": "",
+    }
+    cfg = parse_kv_file(repo_root / PROJECT_CONFIG_NAME)
+    defaults.update({k: v for k, v in cfg.items() if v != "" or k in cfg})
+    return defaults
+
+
+def get_user_config_path() -> Path:
+    alp_home = os.environ.get("ALP_HOME")
+    base = Path(alp_home).expanduser() if alp_home else Path.home() / ".alp"
+    return base / "config"
+
+
+def load_user_config() -> Dict[str, str]:
+    return parse_kv_file(get_user_config_path())
+
+
+def save_user_config(values: Dict[str, str]) -> Path:
+    cfg_path = get_user_config_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(cfg_path.parent, 0o700)
+    write_kv_file(
+        cfg_path,
+        "# ALP Personal User Configuration (Stored outside Git; keep private)",
+        values,
+        mode=0o600,
+    )
+    return cfg_path
+
+
+# ---------------------------------------------------------------------------
+# .log Parsing & Serialization
+# ---------------------------------------------------------------------------
+
+
+def parse_log_file(log_path: Path) -> AssetLog:
+    """Parse an ALP .log file into an AssetLog object."""
+    if not log_path.is_file():
+        raise ALPError(f"Log file not found: {log_path}")
+
+    lines = log_path.read_text(encoding="utf-8").splitlines()
+    header: Dict[str, str] = {}
+    versions: List[VersionEntry] = []
+    current_block: Optional[Dict[str, str]] = None
+    current_ver: Optional[int] = None
+
+    def flush_block() -> None:
+        nonlocal current_block, current_ver
+        if current_ver is not None and current_block is not None:
+            versions.append(
+                VersionEntry(
+                    version=current_ver,
+                    date=current_block.get("DATE", ""),
+                    author=current_block.get("AUTHOR", ""),
+                    raw_sha256=current_block.get("RAW_SHA256", "NONE"),
+                    export_sha256=current_block.get("EXPORT_SHA256", "NONE"),
+                    raw_url=current_block.get("RAW_URL", "NONE"),
+                    export_url=current_block.get("EXPORT_URL", "NONE"),
+                    note=current_block.get("NOTE", ""),
+                )
+            )
+        current_block = None
+        current_ver = None
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = VERSION_HEADER_RE.match(line)
+        if m:
+            flush_block()
+            current_ver = int(m.group(1))
+            current_block = {}
+            continue
+        if ":" in line:
+            k, v = line.split(":", 1)
+            key = k.strip()
+            val = v.strip()
+            if current_block is not None:
+                current_block[key] = val
+            else:
+                header[key] = val
+
+    flush_block()
+
+    target_raw = header.get("TARGET_RAW_PATH", "")
+    if not target_raw:
+        raise ALPError(f"Malformed log file (missing TARGET_RAW_PATH): {log_path}")
+
+    return AssetLog(
+        path=log_path,
+        target_raw_path=target_raw,
+        target_export_path=header.get("TARGET_EXPORT_PATH", "NONE") or "NONE",
+        last_approver=header.get("LAST_APPROVER", "PENDING") or "PENDING",
+        versions=sorted(versions, key=lambda v: v.version, reverse=True),
+    )
+
+
+def format_log_file(asset_log: AssetLog) -> str:
+    """Serialize an AssetLog back into canonical SPEC.md format (newest version first)."""
+    parts = [
+        LOG_HEADER_BANNER,
+        f"TARGET_RAW_PATH: {asset_log.target_raw_path}",
+        f"TARGET_EXPORT_PATH: {asset_log.target_export_path or 'NONE'}",
+        f"LAST_APPROVER: {asset_log.last_approver or 'PENDING'}",
+        "",
+        LOG_HISTORY_BANNER,
+        "",
+    ]
+    for entry in sorted(asset_log.versions, key=lambda v: v.version, reverse=True):
+        clean_note = entry.note.replace("\r", " ").replace("\n", " ").strip()
+        parts.extend(
+            [
+                f"[VERSION: {entry.version}]",
+                f"DATE: {entry.date}",
+                f"AUTHOR: {entry.author}",
+                f"RAW_SHA256: {entry.raw_sha256}",
+                f"EXPORT_SHA256: {entry.export_sha256 or 'NONE'}",
+                f"RAW_URL: {entry.raw_url}",
+                f"EXPORT_URL: {entry.export_url or 'NONE'}",
+                f"NOTE: {clean_note}",
+                "",
+            ]
+        )
+    return "\n".join(parts)
+
+
+def write_log_file_atomic(asset_log: AssetLog) -> None:
+    """Write .log file atomically via a temporary file in the same directory."""
+    asset_log.path.parent.mkdir(parents=True, exist_ok=True)
+    content = format_log_file(asset_log)
+    fd, tmp_name = tempfile.mkstemp(prefix=".alp_log_", dir=str(asset_log.path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_path, asset_log.path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def iter_log_files(repo_root: Path, log_dir_name: str) -> List[Path]:
+    """Return sorted list of all *.log files under design-log/."""
+    log_dir = repo_root / log_dir_name
+    if not log_dir.is_dir():
+        return []
+    return sorted(p for p in log_dir.rglob("*.log") if p.is_file())
+
+
+# ---------------------------------------------------------------------------
+# Rclone & Network Transfer Helpers
+# ---------------------------------------------------------------------------
+
+
+def normalize_direct_url(url: str) -> str:
+    """Convert Dropbox shared viewer links (?dl=0) to direct download links (?dl=1)."""
+    parsed = urllib.parse.urlparse(url.strip())
+    if "dropbox.com" in parsed.netloc.lower():
+        qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        qs["dl"] = ["1"]
+        new_query = urllib.parse.urlencode(qs, doseq=True)
+        return urllib.parse.urlunparse(parsed._replace(query=new_query))
+    return url.strip()
+
+
+def is_http_url(uri: str) -> bool:
+    return uri.startswith("http://") or uri.startswith("https://")
+
+
+def is_file_url(uri: str) -> bool:
+    return uri.startswith("file://")
+
+
+def is_rclone_remote_uri(uri: str) -> bool:
+    """Return True if uri looks like an rclone remote (`remote:path`) or local dir path."""
+    if is_http_url(uri) or is_file_url(uri):
+        return False
+    return ":" in uri or uri.startswith("/")
+
+
+def build_rclone_env(user_cfg: Dict[str, str], remote_name: Optional[str] = None) -> Dict[str, str]:
+    """
+    Build environment dict for `rclone`.
+    If PERSONAL_TOKEN is configured without a named remote, configure an ephemeral
+    `alppersonal` remote via RCLONE_CONFIG_* env vars.
+    """
+    env = os.environ.copy()
+    token = user_cfg.get("PERSONAL_TOKEN", "").strip()
+    provider = (user_cfg.get("PERSONAL_PROVIDER", "") or "dropbox").strip().lower()
+    if token and (not remote_name or remote_name.startswith("alppersonal:")):
+        if provider == "dropbox":
+            token_json = token if token.startswith("{") else json.dumps(
+                {"access_token": token, "token_type": "bearer"}
+            )
+            env["RCLONE_CONFIG_ALPPERSONAL_TYPE"] = "dropbox"
+            env["RCLONE_CONFIG_ALPPERSONAL_TOKEN"] = token_json
+        elif provider == "s3":
+            env["RCLONE_CONFIG_ALPPERSONAL_TYPE"] = "s3"
+            env["RCLONE_CONFIG_ALPPERSONAL_PROVIDER"] = "Other"
+            if ":" in token:
+                access_key, secret_key = token.split(":", 1)
+                env["RCLONE_CONFIG_ALPPERSONAL_ACCESS_KEY_ID"] = access_key
+                env["RCLONE_CONFIG_ALPPERSONAL_SECRET_ACCESS_KEY"] = secret_key
+    return env
+
+
+def run_rclone(args: List[str], env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess[str]:
+    """Invoke rclone safely with argument list."""
+    try:
+        return subprocess.run(
+            ["rclone", *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise ALPError("`rclone` is required for this operation but was not found in PATH.") from exc
+
+
+def join_remote_path(remote_base: str, rel_path: str) -> str:
+    """Join an rclone remote prefix (`remote:dir` or `/abs/dir`) with a relative POSIX path."""
+    clean_rel = rel_path.lstrip("/")
+    if remote_base.endswith(":"):
+        return f"{remote_base}{clean_rel}"
+    return f"{remote_base.rstrip('/')}/{clean_rel}"
+
+
+def upload_via_rclone(
+    local_file: Path,
+    remote_target: str,
+    env: Optional[Dict[str, str]] = None,
+    prefer_link: bool = True,
+) -> str:
+    """
+    Upload `local_file` to `remote_target` using `rclone copyto` and return a direct URL
+    (via `rclone link`) or remote URI / file:// URI for backends without public links.
+    """
+    res = run_rclone(["copyto", str(local_file), remote_target], env=env)
+    if res.returncode != 0:
+        raise ALPError(f"rclone upload failed for {local_file} -> {remote_target}:\n{res.stderr.strip()}")
+
+    if prefer_link:
+        link_res = run_rclone(["link", remote_target], env=env)
+        if link_res.returncode == 0 and link_res.stdout.strip():
+            return normalize_direct_url(link_res.stdout.strip().splitlines()[0])
+
+    # Local filesystem path fallback (great for local remotes & testing)
+    if ":" not in remote_target:
+        return Path(remote_target).resolve().as_uri()
+    return remote_target
+
+
+def download_uri_to_path(uri: str, dest_file: Path, env: Optional[Dict[str, str]] = None) -> None:
+    """Download an http(s)://, file://, or rclone remote URI to `dest_file`."""
+    dest_file.parent.mkdir(parents=True, exist_ok=True)
+    if is_file_url(uri):
+        parsed = urllib.parse.urlparse(uri)
+        src = Path(urllib.request.url2pathname(parsed.path))
+        if not src.is_file():
+            raise ALPError(f"Source file URI does not exist: {uri}")
+        shutil.copy2(src, dest_file)
+        return
+
+    if is_http_url(uri):
+        # Prefer rclone copyurl when available? urllib handles redirects cleanly without temp config
+        req = urllib.request.Request(uri, headers={"User-Agent": f"git-alp/{VERSION}"})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp, dest_file.open("wb") as out:
+                shutil.copyfileobj(resp, out, length=1024 * 1024)
+            return
+        except Exception as exc:
+            dest_file.unlink(missing_ok=True)
+            raise ALPError(f"HTTP download failed for {uri}: {exc}") from exc
+
+    if is_rclone_remote_uri(uri):
+        res = run_rclone(["copyto", uri, str(dest_file)], env=env)
+        if res.returncode != 0:
+            dest_file.unlink(missing_ok=True)
+            raise ALPError(f"rclone download failed for {uri}:\n{res.stderr.strip()}")
+        return
+
+    raise ALPError(f"Unsupported URI scheme: {uri}")
+
+
+def download_and_verify(
+    uri: str,
+    dest_file: Path,
+    expected_sha256: str,
+    label: str,
+    env: Optional[Dict[str, str]] = None,
+) -> str:
+    """
+    Download `uri` into a temporary staging file beside `dest_file`, verify SHA-256
+    (deleting immediately on mismatch), then atomically move to `dest_file`.
+    """
+    expected = validate_sha256_format(expected_sha256, label=f"{label} expected SHA256")
+    dest_file.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".alp_dl_", dir=str(dest_file.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        download_uri_to_path(uri, tmp_path, env=env)
+        actual = verify_sha256_or_purge(tmp_path, expected, label=label)
+        os.replace(tmp_path, dest_file)
+        return actual
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def rotate_remote_backup(
+    remote_base: str,
+    rel_path: str,
+    max_backups: int,
+    env: Optional[Dict[str, str]] = None,
+) -> None:
+    """
+    If `remote_base/rel_path` already exists, copy it into `remote_base/tmp/<rel_path>.<ts>`
+    and prune older backups beyond `max_backups`.
+    """
+    if max_backups <= 0:
+        return
+
+    current_target = join_remote_path(remote_base, rel_path)
+    check = run_rclone(["lsjson", current_target], env=env)
+    if check.returncode != 0:
+        return
+    try:
+        items = json.loads(check.stdout or "[]")
+    except json.JSONDecodeError:
+        return
+    if not items:
+        return
+
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    backup_rel = f"tmp/{rel_path}.{stamp}"
+    backup_target = join_remote_path(remote_base, backup_rel)
+    cp_res = run_rclone(["copyto", current_target, backup_target], env=env)
+    if cp_res.returncode != 0:
+        raise ALPError(f"Failed to archive backup to {backup_target}:\n{cp_res.stderr.strip()}")
+
+    # List existing backups matching this asset inside tmp/<parent>
+    rel_p = Path(rel_path)
+    tmp_parent_rel = f"tmp/{rel_p.parent.as_posix()}" if rel_p.parent.as_posix() != "." else "tmp"
+    tmp_parent_uri = join_remote_path(remote_base, tmp_parent_rel)
+    ls_res = run_rclone(["lsjson", tmp_parent_uri], env=env)
+    if ls_res.returncode != 0:
+        return
+    try:
+        tmp_items = json.loads(ls_res.stdout or "[]")
+    except json.JSONDecodeError:
+        return
+
+    prefix = f"{rel_p.name}."
+    matching = [
+        item for item in tmp_items if not item.get("IsDir") and item.get("Name", "").startswith(prefix)
+    ]
+    matching.sort(key=lambda i: (i.get("ModTime", ""), i.get("Name", "")))
+    excess = len(matching) - max_backups
+    if excess > 0:
+        for old_item in matching[:excess]:
+            old_uri = join_remote_path(tmp_parent_uri, old_item["Name"])
+            run_rclone(["deletefile", old_uri], env=env)
+
+
+# ---------------------------------------------------------------------------
+# Subcommand Implementations
+# ---------------------------------------------------------------------------
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    """Install git-alp into PATH and register global `git alp` alias."""
+    src = Path(__file__).resolve()
+
+    if args.prefix:
+        install_dir = Path(args.prefix).expanduser().resolve()
+    elif os.access("/usr/local/bin", os.W_OK):
+        install_dir = Path("/usr/local/bin")
+    else:
+        install_dir = Path.home() / ".local" / "bin"
+
+    target = install_dir / "git-alp"
+    if not args.alias_only:
+        install_dir.mkdir(parents=True, exist_ok=True)
+        if src != target:
+            shutil.copy2(src, target)
+        os.chmod(target, 0o755)
+        print(f"[ALP] Installed git-alp to {target}")
+        alias_target = str(target)
+    else:
+        alias_target = str(src)
+
+    res = run_git(["config", "--global", "alias.alp", f"!{alias_target}"])
+    if res.returncode != 0:
+        raise ALPError(f"Failed to register global git alias: {res.stderr.strip()}")
+    print(f"[ALP] Registered global Git alias: `git alp` -> {alias_target}")
+
+    path_entries = os.environ.get("PATH", "").split(os.pathsep)
+    if not args.alias_only and str(install_dir) not in path_entries:
+        print(f"[ALP] Note: {install_dir} is not in your PATH, but `git alp` works via Git alias.")
+    print("[ALP] Installation complete. Try running: git alp --help")
+    return 0
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    """Interactive wizard (or flag-driven setup) to generate `.alpconfig`."""
+    repo_root = find_repo_root()
+    cfg_path = repo_root / PROJECT_CONFIG_NAME
+    current = load_project_config(repo_root)
+
+    if args.non_interactive:
+        max_backups = str(args.max_backups if args.max_backups is not None else current["MAX_BACKUPS"])
+        allowed_actors = args.allowed_actors if args.allowed_actors is not None else current["ALLOWED_ACTORS"]
+        log_dir = args.log_dir if args.log_dir is not None else current["DESIGN_LOG_DIR"]
+        raw_remote = args.raw_remote if args.raw_remote is not None else current["RAW_REMOTE"]
+        export_remote = args.export_remote if args.export_remote is not None else current["EXPORT_REMOTE"]
+        personal_remote = (
+            args.personal_remote if args.personal_remote is not None else current["DEFAULT_PERSONAL_REMOTE"]
+        )
+    else:
+        print("=======================================================")
+        print(" Asset Ledger Protocol (ALP) — Project Setup Wizard")
+        print("=======================================================")
+
+        def ask(prompt: str, default: str) -> str:
+            val = input(f"{prompt} [{default}]: ").strip()
+            return val if val else default
+
+        log_dir = ask("Design log directory", current["DESIGN_LOG_DIR"])
+        max_backups = ask("Max backup versions to keep in tmp/", current["MAX_BACKUPS"])
+        allowed_actors = ask(
+            "Allowed GitHub actors/actions for vault updates (comma-separated)",
+            current["ALLOWED_ACTORS"],
+        )
+        raw_remote = ask("Central rclone remote for RAW assets (e.g. dropbox:alp-vault/raw)", current["RAW_REMOTE"])
+        export_remote = ask(
+            "Central rclone remote for EXPORTED assets (e.g. s3:alp-assets/exported)",
+            current["EXPORT_REMOTE"],
+        )
+        personal_remote = ask(
+            "Default personal rclone remote hint for designers (optional)",
+            current["DEFAULT_PERSONAL_REMOTE"],
+        )
+
+    try:
+        backup_int = int(max_backups)
+        if backup_int < 0:
+            raise ValueError
+    except ValueError as exc:
+        raise ALPError(f"MAX_BACKUPS must be a non-negative integer, got: {max_backups!r}") from exc
+
+    # Ensure design-log directory itself is safe
+    validate_safe_rel_path(log_dir, repo_root, label="DESIGN_LOG_DIR")
+    (repo_root / log_dir).mkdir(parents=True, exist_ok=True)
+
+    values = {
+        "DESIGN_LOG_DIR": log_dir,
+        "MAX_BACKUPS": str(backup_int),
+        "ALLOWED_ACTORS": allowed_actors,
+        "RAW_REMOTE": raw_remote,
+        "EXPORT_REMOTE": export_remote,
+        "DEFAULT_PERSONAL_REMOTE": personal_remote,
+    }
+    write_kv_file(cfg_path, "# Asset Ledger Protocol (ALP) Project Configuration", values)
+    print(f"[ALP] Saved project configuration to {cfg_path}")
+    print("[ALP] Commit .alpconfig to Git so your team shares the same pipeline rules.")
+    return 0
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    """Securely manage user-level credentials outside Git (~/.alp/config)."""
+    cfg = load_user_config()
+    changed = False
+
+    if args.token is not None:
+        token_val = args.token
+        if token_val == "__PROMPT__":
+            token_val = getpass.getpass("Enter personal storage access token: ").strip()
+        if not token_val:
+            raise ALPError("Token cannot be empty.")
+        cfg["PERSONAL_TOKEN"] = token_val
+        changed = True
+
+    if args.remote is not None:
+        cfg["PERSONAL_REMOTE"] = args.remote.strip()
+        changed = True
+
+    if args.provider is not None:
+        cfg["PERSONAL_PROVIDER"] = args.provider.strip().lower()
+        changed = True
+
+    if args.github_user is not None:
+        handle = args.github_user.strip()
+        if handle and not handle.startswith("@"):
+            handle = f"@{handle}"
+        cfg["GITHUB_USERNAME"] = handle
+        changed = True
+
+    if changed:
+        cfg_path = save_user_config(cfg)
+        print(f"[ALP] Personal configuration saved securely to {cfg_path} (mode 0600).")
+
+    if args.show or not changed:
+        cfg_path = get_user_config_path()
+        print(f"ALP User Config ({cfg_path}):")
+        tok = cfg.get("PERSONAL_TOKEN", "")
+        masked = f"{'*' * max(4, len(tok) - 4)}{tok[-4:]}" if tok else "(not set)"
+        print(f"  PERSONAL_TOKEN:    {masked}")
+        print(f"  PERSONAL_REMOTE:   {cfg.get('PERSONAL_REMOTE') or '(not set)'}")
+        print(f"  PERSONAL_PROVIDER: {cfg.get('PERSONAL_PROVIDER') or 'dropbox'}")
+        print(f"  GITHUB_USERNAME:   {cfg.get('GITHUB_USERNAME') or '(not set)'}")
+    return 0
+
+
+def resolve_push_remote(
+    explicit_remote: Optional[str],
+    user_cfg: Dict[str, str],
+    proj_cfg: Dict[str, str],
+) -> Optional[str]:
+    if explicit_remote:
+        return explicit_remote.strip()
+    if user_cfg.get("PERSONAL_REMOTE", "").strip():
+        return user_cfg["PERSONAL_REMOTE"].strip()
+    if user_cfg.get("PERSONAL_TOKEN", "").strip():
+        return "alppersonal:alp-staging"
+    if proj_cfg.get("DEFAULT_PERSONAL_REMOTE", "").strip():
+        return proj_cfg["DEFAULT_PERSONAL_REMOTE"].strip()
+    return None
+
+
+def cmd_push(args: argparse.Namespace) -> int:
+    """Hash raw/export files, upload to personal storage via rclone, and record new version in .log."""
+    repo_root = find_repo_root()
+    proj_cfg = load_project_config(repo_root)
+    user_cfg = load_user_config()
+    log_dir_name = proj_cfg["DESIGN_LOG_DIR"]
+
+    raw_file = Path(args.raw_file).resolve()
+    if not raw_file.is_file():
+        raise ALPError(f"Raw asset file not found: {args.raw_file}")
+
+    try:
+        rel_raw = raw_file.relative_to(repo_root).as_posix()
+    except ValueError:
+        # File outside repo root: store under its filename unless --raw-target is provided
+        rel_raw = raw_file.name
+    if args.raw_target:
+        rel_raw = args.raw_target
+    validate_safe_rel_path(rel_raw, repo_root, label="TARGET_RAW_PATH")
+
+    export_file: Optional[Path] = None
+    rel_export = "NONE"
+    if args.export_file:
+        export_file = Path(args.export_file).resolve()
+        if not export_file.is_file():
+            raise ALPError(f"Export asset file not found: {args.export_file}")
+        try:
+            rel_export = export_file.relative_to(repo_root).as_posix()
+        except ValueError:
+            rel_export = export_file.name
+        validate_safe_rel_path(rel_export, repo_root, label="TARGET_EXPORT_PATH")
+
+    log_path = (
+        Path(args.log).resolve()
+        if args.log
+        else (repo_root / log_dir_name / f"{rel_raw}.log")
+    )
+
+    print(f"[ALP] Computing SHA-256 for {raw_file.name}...")
+    raw_sha = compute_sha256(raw_file)
+    export_sha = compute_sha256(export_file) if export_file else "NONE"
+    print(f"[ALP] RAW_SHA256:    {raw_sha}")
+    if export_file:
+        print(f"[ALP] EXPORT_SHA256: {export_sha}")
+
+    remote_base = resolve_push_remote(args.remote, user_cfg, proj_cfg)
+    rclone_env = build_rclone_env(user_cfg, remote_base)
+
+    if args.raw_url:
+        raw_url = normalize_direct_url(args.raw_url)
+    else:
+        if not remote_base:
+            raise ALPError(
+                "No personal upload remote or token configured.\n"
+                "Run `git alp config --token` or `git alp config --remote <remote:path>`, "
+                "or pass `--remote` / `--raw-url`."
+            )
+        remote_raw_target = join_remote_path(remote_base, rel_raw)
+        print(f"[ALP] Uploading raw asset via rclone -> {remote_raw_target}")
+        raw_url = upload_via_rclone(raw_file, remote_raw_target, env=rclone_env, prefer_link=True)
+
+    export_url = "NONE"
+    if export_file:
+        if args.export_url:
+            export_url = normalize_direct_url(args.export_url)
+        else:
+            if not remote_base:
+                raise ALPError("No personal upload remote configured for export file.")
+            remote_export_target = join_remote_path(remote_base, rel_export)
+            print(f"[ALP] Uploading export asset via rclone -> {remote_export_target}")
+            export_url = upload_via_rclone(
+                export_file, remote_export_target, env=rclone_env, prefer_link=True
+            )
+
+    note = args.note
+    if not note:
+        note = input("[?] Enter change description (NOTE): ").strip()
+    if not note:
+        note = "Asset updated."
+
+    author = detect_author(user_cfg, repo_root)
+    now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    if log_path.is_file():
+        asset_log = parse_log_file(log_path)
+        next_ver = (asset_log.latest.version + 1) if asset_log.latest else 1
+        if rel_export != "NONE":
+            asset_log.target_export_path = rel_export
+        asset_log.last_approver = "PENDING"
+    else:
+        next_ver = 1
+        asset_log = AssetLog(
+            path=log_path,
+            target_raw_path=rel_raw,
+            target_export_path=rel_export,
+            last_approver="PENDING",
+            versions=[],
+        )
+
+    asset_log.versions.insert(
+        0,
+        VersionEntry(
+            version=next_ver,
+            date=now_utc,
+            author=author,
+            raw_sha256=raw_sha,
+            export_sha256=export_sha,
+            raw_url=raw_url,
+            export_url=export_url,
+            note=note,
+        ),
+    )
+    write_log_file_atomic(asset_log)
+
+    rel_log = log_path
+    try:
+        rel_log = log_path.relative_to(repo_root)
+    except ValueError:
+        pass
+    print(f"[ALP] Recorded [VERSION: {next_ver}] by {author} in {rel_log}")
+    print(f"[ALP] Next step: git add {rel_log} && git commit -m \"assets: update {raw_file.name} (v{next_ver})\"")
+    return 0
+
+
+def cmd_list(_args: argparse.Namespace) -> int:
+    """Display a grep-friendly catalog table of all assets in design-log/."""
+    repo_root = find_repo_root()
+    proj_cfg = load_project_config(repo_root)
+    log_dir_name = proj_cfg["DESIGN_LOG_DIR"]
+    log_files = iter_log_files(repo_root, log_dir_name)
+
+    if not log_files:
+        print(f"No .log files found under {repo_root / log_dir_name}.")
+        return 0
+
+    rows: List[Tuple[str, str, str, str, str]] = []
+    log_root = (repo_root / log_dir_name).resolve()
+    for lf in log_files:
+        parsed = parse_log_file(lf)
+        asset_id = lf.resolve().relative_to(log_root).as_posix()
+        if asset_id.endswith(".log"):
+            asset_id = asset_id[:-4]
+        latest = parsed.latest
+        ver_str = f"v{latest.version}" if latest else "v0"
+        rows.append(
+            (
+                asset_id,
+                ver_str,
+                parsed.target_raw_path,
+                parsed.target_export_path,
+                parsed.last_approver,
+            )
+        )
+
+    headers = ("ASSET", "VER", "TARGET_RAW_PATH", "TARGET_EXPORT_PATH", "LAST_APPROVER")
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for i, col in enumerate(row):
+            widths[i] = max(widths[i], len(col))
+
+    fmt = " | ".join(f"{{:<{w}}}" for w in widths)
+    sep = "-+-".join("-" * w for w in widths)
+    print(fmt.format(*headers))
+    print(sep)
+    for row in rows:
+        print(fmt.format(*row))
+    return 0
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    """Display latest version, author, approver, and changelog note for each asset."""
+    repo_root = find_repo_root()
+    proj_cfg = load_project_config(repo_root)
+    log_dir_name = proj_cfg["DESIGN_LOG_DIR"]
+    log_files = iter_log_files(repo_root, log_dir_name)
+
+    if not log_files:
+        print(f"No .log files found under {repo_root / log_dir_name}.")
+        return 0
+
+    log_root = (repo_root / log_dir_name).resolve()
+    for idx, lf in enumerate(log_files):
+        parsed = parse_log_file(lf)
+        rel_id = lf.resolve().relative_to(log_root).as_posix()
+        latest = parsed.latest
+        if idx > 0:
+            print("-" * 72)
+        print(f"Asset:         {rel_id}")
+        print(f"Raw Path:      {parsed.target_raw_path}")
+        print(f"Export Path:   {parsed.target_export_path}")
+        print(f"Last Approver: {parsed.last_approver}")
+        if latest:
+            print(f"Latest Ver:    v{latest.version} ({latest.date})")
+            print(f"Author:        {latest.author}")
+            print(f"Raw SHA256:    {latest.raw_sha256[:16]}...")
+            if latest.export_sha256 != "NONE":
+                print(f"Export SHA256: {latest.export_sha256[:16]}...")
+            print(f"Note:          {latest.note}")
+        else:
+            print("Latest Ver:    (no versions recorded)")
+    return 0
+
+
+def resolve_asset_log(repo_root: Path, log_dir_name: str, query: str) -> Path:
+    """Locate a .log file by exact path, relative asset id, or unique basename."""
+    direct = Path(query)
+    if direct.is_file():
+        return direct.resolve()
+
+    log_root = (repo_root / log_dir_name).resolve()
+    candidate_rel = query if query.endswith(".log") else f"{query}.log"
+    if (log_root / candidate_rel).is_file():
+        return (log_root / candidate_rel).resolve()
+
+    all_logs = iter_log_files(repo_root, log_dir_name)
+    q_norm = query.rstrip("/")
+    matches: List[Path] = []
+    for lf in all_logs:
+        rel = lf.resolve().relative_to(log_root).as_posix()
+        rel_no_log = rel[:-4] if rel.endswith(".log") else rel
+        name_no_log = lf.name[:-4] if lf.name.endswith(".log") else lf.name
+        stem_no_ext = Path(name_no_log).stem
+        parsed = parse_log_file(lf)
+        if q_norm in {
+            rel,
+            rel_no_log,
+            lf.name,
+            name_no_log,
+            stem_no_ext,
+            parsed.target_raw_path,
+            Path(parsed.target_raw_path).name,
+            Path(parsed.target_raw_path).stem,
+        }:
+            matches.append(lf)
+
+    if not matches:
+        raise ALPError(f"Asset '{query}' not found in {log_root}.")
+    if len(matches) > 1:
+        options = "\n  - ".join(m.resolve().relative_to(log_root).as_posix() for m in matches)
+        raise ALPError(f"Asset query '{query}' is ambiguous. Matches:\n  - {options}")
+    return matches[0]
+
+
+def cmd_fetch(args: argparse.Namespace) -> int:
+    """Download raw asset into Downloaded_Assets/ with strict path safety and SHA-256 check."""
+    repo_root = find_repo_root()
+    proj_cfg = load_project_config(repo_root)
+    user_cfg = load_user_config()
+    log_path = resolve_asset_log(repo_root, proj_cfg["DESIGN_LOG_DIR"], args.asset_name)
+    asset_log = parse_log_file(log_path)
+
+    if args.version is not None:
+        matches = [v for v in asset_log.versions if v.version == args.version]
+        if not matches:
+            raise ALPError(f"Version {args.version} not found in {log_path}")
+        entry = matches[0]
+    else:
+        entry = asset_log.latest
+        if entry is None:
+            raise ALPError(f"No versions recorded in {log_path}")
+
+    if not entry.raw_url or entry.raw_url == "NONE":
+        raise ALPError(f"Version {entry.version} has no RAW_URL.")
+
+    out_root = Path(args.out_dir).resolve() if args.out_dir else (repo_root / DOWNLOADED_ASSETS_DIR)
+    dest_file = validate_safe_rel_path(asset_log.target_raw_path, out_root, label="TARGET_RAW_PATH")
+
+    print(f"[ALP] Fetching raw asset v{entry.version} -> {dest_file}")
+    env = build_rclone_env(user_cfg, entry.raw_url)
+    verified_sha = download_and_verify(
+        entry.raw_url,
+        dest_file,
+        entry.raw_sha256,
+        label=asset_log.target_raw_path,
+        env=env,
+    )
+    print(f"[ALP] Verified SHA-256 ({verified_sha[:16]}...) -> {dest_file}")
+    return 0
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    """Recursively scan design-log/ and bulk-sync lightweight exported assets with SHA-256 verification."""
+    repo_root = find_repo_root()
+    proj_cfg = load_project_config(repo_root)
+    user_cfg = load_user_config()
+    log_files = iter_log_files(repo_root, proj_cfg["DESIGN_LOG_DIR"])
+
+    if not log_files:
+        print("[ALP] No asset logs found to sync.")
+        return 0
+
+    synced = 0
+    skipped = 0
+    failed = 0
+
+    for lf in log_files:
+        asset_log = parse_log_file(lf)
+        entry = asset_log.latest
+        if (
+            entry is None
+            or asset_log.target_export_path == "NONE"
+            or entry.export_url == "NONE"
+            or entry.export_sha256 == "NONE"
+        ):
+            skipped += 1
+            continue
+
+        try:
+            dest_file = validate_safe_rel_path(
+                asset_log.target_export_path, repo_root, label="TARGET_EXPORT_PATH"
+            )
+            expected_sha = validate_sha256_format(entry.export_sha256, label="EXPORT_SHA256")
+            if dest_file.is_file() and not args.force:
+                if compute_sha256(dest_file) == expected_sha:
+                    print(f"[ALP] [UP-TO-DATE] {asset_log.target_export_path}")
+                    skipped += 1
+                    continue
+
+            print(f"[ALP] [SYNC] {asset_log.target_export_path} (v{entry.version})")
+            env = build_rclone_env(user_cfg, entry.export_url)
+            download_and_verify(
+                entry.export_url,
+                dest_file,
+                expected_sha,
+                label=asset_log.target_export_path,
+                env=env,
+            )
+            print(f"[ALP] [VERIFIED] {asset_log.target_export_path}")
+            synced += 1
+        except ALPError as exc:
+            print(f"[ALP] [ERROR] {lf.name}: {exc}", file=sys.stderr)
+            failed += 1
+
+    print(f"[ALP] Sync summary: {synced} updated, {skipped} skipped, {failed} failed.")
+    return 1 if failed > 0 else 0
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    """
+    Manual vaulting pipeline for teams without GitHub Actions:
+    Verify temp downloads -> rotate <= MAX_BACKUPS in tmp/ -> upload to central Dropbox/S3
+    -> replace temp links with permanent links & update LAST_APPROVER.
+    """
+    repo_root = find_repo_root()
+    proj_cfg = load_project_config(repo_root)
+    user_cfg = load_user_config()
+    log_path = Path(args.log_file).resolve()
+    asset_log = parse_log_file(log_path)
+    entry = asset_log.latest
+    if entry is None:
+        raise ALPError(f"No versions recorded in {log_path}")
+
+    actor = detect_actor(user_cfg, repo_root, explicit=args.actor)
+    allowed_raw = [
+        normalize_actor_token(a)
+        for a in proj_cfg.get("ALLOWED_ACTORS", "").split(",")
+        if a.strip()
+    ]
+    if allowed_raw and not args.force and normalize_actor_token(actor) not in allowed_raw:
+        raise ALPError(
+            f"Unauthorized actor {actor!r}. Allowed actors in {PROJECT_CONFIG_NAME}: "
+            f"{proj_cfg.get('ALLOWED_ACTORS')}"
+        )
+
+    validate_safe_rel_path(asset_log.target_raw_path, repo_root, label="TARGET_RAW_PATH")
+    if asset_log.target_export_path != "NONE":
+        validate_safe_rel_path(asset_log.target_export_path, repo_root, label="TARGET_EXPORT_PATH")
+
+    max_backups = int(proj_cfg.get("MAX_BACKUPS", str(DEFAULT_MAX_BACKUPS)))
+    raw_remote = proj_cfg.get("RAW_REMOTE", "").strip()
+    export_remote = proj_cfg.get("EXPORT_REMOTE", "").strip()
+    if not raw_remote:
+        raise ALPError("RAW_REMOTE is not configured in .alpconfig.")
+
+    with tempfile.TemporaryDirectory(prefix="alp_update_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        raw_stage = tmp_root / "raw_asset"
+        print(f"[ALP] Downloading & verifying temporary raw file from {entry.raw_url}...")
+        verified_raw_sha = download_and_verify(
+            entry.raw_url,
+            raw_stage,
+            entry.raw_sha256,
+            label=asset_log.target_raw_path,
+            env=build_rclone_env(user_cfg, entry.raw_url),
+        )
+        print(f"[ALP] Raw SHA-256 verified: {verified_raw_sha}")
+
+        rotate_remote_backup(raw_remote, asset_log.target_raw_path, max_backups)
+        central_raw_target = join_remote_path(raw_remote, asset_log.target_raw_path)
+        print(f"[ALP] Vaulting raw file -> {central_raw_target}")
+        new_raw_url = upload_via_rclone(raw_stage, central_raw_target, prefer_link=True)
+        entry.raw_url = new_raw_url
+        entry.raw_sha256 = verified_raw_sha
+
+        if (
+            asset_log.target_export_path != "NONE"
+            and entry.export_url != "NONE"
+            and entry.export_sha256 != "NONE"
+        ):
+            if not export_remote:
+                raise ALPError("EXPORT_REMOTE is not configured in .alpconfig.")
+            export_stage = tmp_root / "export_asset"
+            print(f"[ALP] Downloading & verifying temporary export file from {entry.export_url}...")
+            verified_export_sha = download_and_verify(
+                entry.export_url,
+                export_stage,
+                entry.export_sha256,
+                label=asset_log.target_export_path,
+                env=build_rclone_env(user_cfg, entry.export_url),
+            )
+            print(f"[ALP] Export SHA-256 verified: {verified_export_sha}")
+
+            rotate_remote_backup(export_remote, asset_log.target_export_path, max_backups)
+            central_export_target = join_remote_path(export_remote, asset_log.target_export_path)
+            print(f"[ALP] Vaulting export file -> {central_export_target}")
+            new_export_url = upload_via_rclone(export_stage, central_export_target, prefer_link=True)
+            entry.export_url = new_export_url
+            entry.export_sha256 = verified_export_sha
+
+    approver_handle = actor if actor.startswith("@") or "[bot]" in actor else f"@{actor}"
+    asset_log.last_approver = approver_handle
+    write_log_file_atomic(asset_log)
+    print(f"[ALP] Updated {log_path} with permanent central links (LAST_APPROVER: {approver_handle}).")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI Argument Parser
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="git alp",
+        description="Asset Ledger Protocol (ALP) — Versioned binary assets without LFS bloat.",
+    )
+    parser.add_argument("--version", action="version", version=f"git-alp {VERSION}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_install = sub.add_parser("install", help="Install git-alp and register global `git alp` alias.")
+    p_install.add_argument("--prefix", help="Target directory for executable (default: /usr/local/bin or ~/.local/bin)")
+    p_install.add_argument("--alias-only", action="store_true", help="Only register global git alias without copying")
+    p_install.set_defaults(func=cmd_install)
+
+    p_setup = sub.add_parser("setup", help="Interactive wizard to create .alpconfig.")
+    p_setup.add_argument("--non-interactive", action="store_true", help="Run without interactive prompts")
+    p_setup.add_argument("--log-dir", help="Design log directory (default: design-log)")
+    p_setup.add_argument("--max-backups", type=int, help="Max backup versions to retain in tmp/")
+    p_setup.add_argument("--allowed-actors", help="Comma-separated allowed GitHub actors")
+    p_setup.add_argument("--raw-remote", help="Central rclone remote for raw assets")
+    p_setup.add_argument("--export-remote", help="Central rclone remote for exported assets")
+    p_setup.add_argument("--personal-remote", help="Default personal rclone remote hint")
+    p_setup.set_defaults(func=cmd_setup)
+
+    p_cfg = sub.add_parser("config", help="Store personal credentials outside Git (~/.alp/config).")
+    p_cfg.add_argument(
+        "--token",
+        nargs="?",
+        const="__PROMPT__",
+        help="Personal storage access token (omit value for hidden prompt)",
+    )
+    p_cfg.add_argument("--remote", help="Personal rclone remote path (e.g. my-dropbox:alp-staging)")
+    p_cfg.add_argument("--provider", choices=["dropbox", "s3", "local"], help="Token provider type")
+    p_cfg.add_argument("--github-user", help="Your GitHub username (e.g. @sara-designer)")
+    p_cfg.add_argument("--show", action="store_true", help="Display current personal configuration")
+    p_cfg.set_defaults(func=cmd_config)
+
+    p_push = sub.add_parser("push", help="Hash, upload to personal storage, and log a new asset version.")
+    p_push.add_argument("raw_file", help="Path to local raw asset file (e.g. characters/hero.kra)")
+    p_push.add_argument("export_file", nargs="?", help="Optional path to exported lightweight asset (e.g. hero.png)")
+    p_push.add_argument("-m", "--note", help="Change description note (prompts if omitted)")
+    p_push.add_argument("--log", help="Override target .log file path")
+    p_push.add_argument("--raw-target", help="Override TARGET_RAW_PATH inside header")
+    p_push.add_argument("--remote", help="Override personal rclone remote for upload")
+    p_push.add_argument("--raw-url", help="Use an already-uploaded RAW_URL instead of uploading")
+    p_push.add_argument("--export-url", help="Use an already-uploaded EXPORT_URL instead of uploading")
+    p_push.set_defaults(func=cmd_push)
+
+    p_list = sub.add_parser("list", help="List all assets in design-log/ (grep-friendly).")
+    p_list.set_defaults(func=cmd_list)
+
+    p_status = sub.add_parser("status", help="Show latest versions, approvers, and changelog notes.")
+    p_status.set_defaults(func=cmd_status)
+
+    p_fetch = sub.add_parser("fetch", help="Download raw asset to Downloaded_Assets/ with SHA-256 check.")
+    p_fetch.add_argument("asset_name", help="Asset name, relative ID, or .log path")
+    p_fetch.add_argument("--version", type=int, help="Fetch a specific historical version number")
+    p_fetch.add_argument("--out-dir", help=f"Destination directory (default: {DOWNLOADED_ASSETS_DIR})")
+    p_fetch.set_defaults(func=cmd_fetch)
+
+    p_sync = sub.add_parser("sync", help="Bulk-download lightweight exported assets via rclone and verify SHA-256.")
+    p_sync.add_argument("--force", action="store_true", help="Re-download even if local SHA-256 matches")
+    p_sync.set_defaults(func=cmd_sync)
+
+    p_update = sub.add_parser("update", help="Verify temp links, rotate tmp/ backups, and vault to central storage.")
+    p_update.add_argument("log_file", help="Path to the .log file to vault")
+    p_update.add_argument("--actor", help="Approver actor identity (default: GITHUB_ACTOR or git user)")
+    p_update.add_argument("--force", action="store_true", help="Bypass ALLOWED_ACTORS check")
+    p_update.set_defaults(func=cmd_update)
+
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except ALPError as exc:
+        print(f"[ALP] ERROR: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\n[ALP] Cancelled.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

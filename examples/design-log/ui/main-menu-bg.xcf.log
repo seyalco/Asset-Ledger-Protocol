@@ -1,0 +1,19 @@
+# ==============================================================================
+# ASSET LEDGER PROTOCOL (ALP) - ASSET LOG
+# ==============================================================================
+TARGET_RAW_PATH: ui/main-menu-bg.xcf
+TARGET_EXPORT_PATH: assets/ui/main-menu-bg.png
+LAST_APPROVER: github-actions[bot]
+
+# ==============================================================================
+# VERSION HISTORY
+# ==============================================================================
+
+[VERSION: 1]
+DATE: 2026-12-05 14:20:00 UTC
+AUTHOR: @mina-ui (Mina Karimi)
+RAW_SHA256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+EXPORT_SHA256: d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35
+RAW_URL: https://www.dropbox.com/scl/fi/example-menu-v1/main-menu-bg.xcf?dl=1
+EXPORT_URL: s3:forgeyard-assets/exported/assets/ui/main-menu-bg.png
+NOTE: Initial dark slate main menu background composition.

@@ -1,0 +1,13 @@
+# ALP local workspace directories (downloaded binaries are never committed)
+Downloaded_Assets/
+.alp-tmp/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# OS / Editor
+.DS_Store
+Thumbs.db

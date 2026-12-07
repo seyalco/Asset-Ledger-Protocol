@@ -1,0 +1,28 @@
+# ==============================================================================
+# ASSET LEDGER PROTOCOL (ALP) - ASSET LOG
+# ==============================================================================
+TARGET_RAW_PATH: characters/hero.kra
+TARGET_EXPORT_PATH: assets/textures/characters/hero.png
+LAST_APPROVER: @art-director
+
+# ==============================================================================
+# VERSION HISTORY
+# ==============================================================================
+
+[VERSION: 2]
+DATE: 2026-12-07 06:00:00 UTC
+AUTHOR: @sara-designer (Sara Ahmadi)
+RAW_SHA256: 4fc9b3294711fdb8530a1470559bc8bc8f7c166d48225e3648cf498bc535e69e
+EXPORT_SHA256: 2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae
+RAW_URL: https://www.dropbox.com/scl/fi/example-hero-v2/hero.kra?dl=1
+EXPORT_URL: s3:forgeyard-assets/exported/assets/textures/characters/hero.png
+NOTE: Adjusted warm color grading and refined armor highlights.
+
+[VERSION: 1]
+DATE: 2026-12-01 10:15:00 UTC
+AUTHOR: @ali-art (Ali Rezaei)
+RAW_SHA256: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+EXPORT_SHA256: NONE
+RAW_URL: https://www.dropbox.com/scl/fi/example-hero-v1/hero.kra?dl=1
+EXPORT_URL: NONE
+NOTE: Initial base character sketch and layer structure.
