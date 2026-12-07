@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-git-alp — Asset Ledger Protocol (ALP) CLI
+git-alp — Asset Ledger Protocol (ALP) CLI & Web Studio
 
 A lightweight, secure, Git-native asset ledger manager that tracks large
 binary design assets via text ledgers in `design-log/` and external cloud
@@ -10,24 +10,29 @@ storage via `rclone`, eliminating Git LFS bloat.
 from __future__ import annotations
 
 import argparse
+import base64
 import dataclasses
 import datetime
 import getpass
 import hashlib
+import http.server
 import json
+import mimetypes
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.parse
 import urllib.request
+import webbrowser
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
-VERSION = "1.0.0"
+VERSION = "0.2.0"
 DEFAULT_LOG_DIR = "design-log"
 DEFAULT_MAX_BACKUPS = 3
 DEFAULT_ALLOWED_ACTORS = "github-actions[bot]"
@@ -35,6 +40,7 @@ DOWNLOADED_ASSETS_DIR = "Downloaded_Assets"
 PROJECT_CONFIG_NAME = ".alpconfig"
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 VERSION_HEADER_RE = re.compile(r"^\[VERSION:\s*(\d+)\]\s*$")
+SAFE_PREVIEW_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 
 LOG_HEADER_BANNER = (
     "# ==============================================================================\n"
@@ -127,7 +133,6 @@ def validate_safe_rel_path(rel_path: str, base_dir: Path, label: str = "path") -
         raise ALPError(f"Security error: path traversal detected in {label}: {rel_path!r}")
 
     base_resolved = base_dir.resolve()
-    # Check any existing intermediate path components for symlinks escaping base_dir
     probe = base_dir
     for part in parts[:-1]:
         probe = probe / part
@@ -189,12 +194,17 @@ def verify_sha256_or_purge(file_path: Path, expected_sha: str, label: str = "fil
     return actual
 
 
-def run_git(args: List[str], cwd: Optional[Path] = None) -> subprocess.CompletedProcess[str]:
+def run_git(
+    args: List[str],
+    cwd: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> subprocess.CompletedProcess[str]:
     """Run a git command safely without a shell."""
     try:
         return subprocess.run(
             ["git", *args],
             cwd=str(cwd) if cwd else None,
+            env=env,
             capture_output=True,
             text=True,
             check=False,
@@ -287,6 +297,8 @@ def load_project_config(repo_root: Path) -> Dict[str, str]:
     }
     cfg = parse_kv_file(repo_root / PROJECT_CONFIG_NAME)
     defaults.update({k: v for k, v in cfg.items() if v != "" or k in cfg})
+    # Ensure DESIGN_LOG_DIR cannot escape repo_root
+    validate_safe_rel_path(defaults["DESIGN_LOG_DIR"], repo_root, label="DESIGN_LOG_DIR")
     return defaults
 
 
@@ -311,6 +323,12 @@ def save_user_config(values: Dict[str, str]) -> Path:
         mode=0o600,
     )
     return cfg_path
+
+
+def mask_secret(secret: str) -> str:
+    if not secret:
+        return "(not set)"
+    return f"{'*' * max(4, len(secret) - 4)}{secret[-4:]}"
 
 
 # ---------------------------------------------------------------------------
@@ -531,7 +549,6 @@ def upload_via_rclone(
         if link_res.returncode == 0 and link_res.stdout.strip():
             return normalize_direct_url(link_res.stdout.strip().splitlines()[0])
 
-    # Local filesystem path fallback (great for local remotes & testing)
     if ":" not in remote_target:
         return Path(remote_target).resolve().as_uri()
     return remote_target
@@ -549,7 +566,6 @@ def download_uri_to_path(uri: str, dest_file: Path, env: Optional[Dict[str, str]
         return
 
     if is_http_url(uri):
-        # Prefer rclone copyurl when available? urllib handles redirects cleanly without temp config
         req = urllib.request.Request(uri, headers={"User-Agent": f"git-alp/{VERSION}"})
         try:
             with urllib.request.urlopen(req, timeout=120) as resp, dest_file.open("wb") as out:
@@ -626,7 +642,6 @@ def rotate_remote_backup(
     if cp_res.returncode != 0:
         raise ALPError(f"Failed to archive backup to {backup_target}:\n{cp_res.stderr.strip()}")
 
-    # List existing backups matching this asset inside tmp/<parent>
     rel_p = Path(rel_path)
     tmp_parent_rel = f"tmp/{rel_p.parent.as_posix()}" if rel_p.parent.as_posix() != "." else "tmp"
     tmp_parent_uri = join_remote_path(remote_base, tmp_parent_rel)
@@ -648,6 +663,434 @@ def rotate_remote_backup(
         for old_item in matching[:excess]:
             old_uri = join_remote_path(tmp_parent_uri, old_item["Name"])
             run_rclone(["deletefile", old_uri], env=env)
+
+
+# ---------------------------------------------------------------------------
+# Reusable Core Operations (Shared between CLI & Web GUI)
+# ---------------------------------------------------------------------------
+
+
+def resolve_asset_log(repo_root: Path, log_dir_name: str, query: str) -> Path:
+    """Locate a .log file by exact path, relative asset id, or unique basename."""
+    direct = Path(query)
+    log_root = (repo_root / log_dir_name).resolve()
+    if direct.is_file():
+        resolved_direct = direct.resolve()
+        try:
+            resolved_direct.relative_to(log_root)
+            return resolved_direct
+        except ValueError:
+            if direct.is_absolute():
+                return resolved_direct
+
+    candidate_rel = query if query.endswith(".log") else f"{query}.log"
+    candidate_path = (log_root / candidate_rel).resolve()
+    try:
+        candidate_path.relative_to(log_root)
+        if candidate_path.is_file():
+            return candidate_path
+    except ValueError:
+        pass
+
+    all_logs = iter_log_files(repo_root, log_dir_name)
+    q_norm = query.rstrip("/")
+    matches: List[Path] = []
+    for lf in all_logs:
+        rel = lf.resolve().relative_to(log_root).as_posix()
+        rel_no_log = rel[:-4] if rel.endswith(".log") else rel
+        name_no_log = lf.name[:-4] if lf.name.endswith(".log") else lf.name
+        stem_no_ext = Path(name_no_log).stem
+        parsed = parse_log_file(lf)
+        if q_norm in {
+            rel,
+            rel_no_log,
+            lf.name,
+            name_no_log,
+            stem_no_ext,
+            parsed.target_raw_path,
+            Path(parsed.target_raw_path).name,
+            Path(parsed.target_raw_path).stem,
+        }:
+            matches.append(lf)
+
+    if not matches:
+        raise ALPError(f"Asset '{query}' not found in {log_root}.")
+    if len(matches) > 1:
+        options = "\n  - ".join(m.resolve().relative_to(log_root).as_posix() for m in matches)
+        raise ALPError(f"Asset query '{query}' is ambiguous. Matches:\n  - {options}")
+    return matches[0]
+
+
+def resolve_push_remote(
+    explicit_remote: Optional[str],
+    user_cfg: Dict[str, str],
+    proj_cfg: Dict[str, str],
+) -> Optional[str]:
+    if explicit_remote:
+        return explicit_remote.strip()
+    if user_cfg.get("PERSONAL_REMOTE", "").strip():
+        return user_cfg["PERSONAL_REMOTE"].strip()
+    if user_cfg.get("PERSONAL_TOKEN", "").strip():
+        return "alppersonal:alp-staging"
+    if proj_cfg.get("DEFAULT_PERSONAL_REMOTE", "").strip():
+        return proj_cfg["DEFAULT_PERSONAL_REMOTE"].strip()
+    return None
+
+
+def perform_push(
+    repo_root: Path,
+    raw_file: Path,
+    export_file: Optional[Path] = None,
+    note: str = "",
+    log_override: Optional[Path] = None,
+    raw_target: Optional[str] = None,
+    export_target: Optional[str] = None,
+    remote: Optional[str] = None,
+    raw_url_override: Optional[str] = None,
+    export_url_override: Optional[str] = None,
+    emit: Callable[[str], None] = print,
+) -> Dict[str, Any]:
+    """Core push workflow shared by `git alp push` and the Web Studio."""
+    proj_cfg = load_project_config(repo_root)
+    user_cfg = load_user_config()
+    log_dir_name = proj_cfg["DESIGN_LOG_DIR"]
+
+    raw_resolved = raw_file.resolve()
+    if not raw_resolved.is_file():
+        raise ALPError(f"Raw asset file not found: {raw_file}")
+
+    if raw_target:
+        rel_raw = raw_target.strip()
+    else:
+        try:
+            rel_raw = raw_resolved.relative_to(repo_root).as_posix()
+        except ValueError:
+            rel_raw = raw_resolved.name
+    validate_safe_rel_path(rel_raw, repo_root, label="TARGET_RAW_PATH")
+
+    export_resolved: Optional[Path] = None
+    rel_export = "NONE"
+    if export_file is not None:
+        export_resolved = export_file.resolve()
+        if not export_resolved.is_file():
+            raise ALPError(f"Export asset file not found: {export_file}")
+        if export_target:
+            rel_export = export_target.strip()
+        else:
+            try:
+                rel_export = export_resolved.relative_to(repo_root).as_posix()
+            except ValueError:
+                rel_export = export_resolved.name
+        validate_safe_rel_path(rel_export, repo_root, label="TARGET_EXPORT_PATH")
+
+    log_path = (
+        log_override.resolve()
+        if log_override is not None
+        else (repo_root / log_dir_name / f"{rel_raw}.log")
+    )
+
+    emit(f"[ALP] Computing SHA-256 for {raw_resolved.name}...")
+    raw_sha = compute_sha256(raw_resolved)
+    export_sha = compute_sha256(export_resolved) if export_resolved else "NONE"
+    emit(f"[ALP] RAW_SHA256:    {raw_sha}")
+    if export_resolved:
+        emit(f"[ALP] EXPORT_SHA256: {export_sha}")
+
+    remote_base = resolve_push_remote(remote, user_cfg, proj_cfg)
+    rclone_env = build_rclone_env(user_cfg, remote_base)
+
+    if raw_url_override:
+        raw_url = normalize_direct_url(raw_url_override)
+    else:
+        if not remote_base:
+            raise ALPError(
+                "No personal upload remote or token configured.\n"
+                "Run `git alp config --token` or `git alp config --remote <remote:path>`, "
+                "or pass `--remote` / `--raw-url`."
+            )
+        remote_raw_target = join_remote_path(remote_base, rel_raw)
+        emit(f"[ALP] Uploading raw asset via rclone -> {remote_raw_target}")
+        raw_url = upload_via_rclone(raw_resolved, remote_raw_target, env=rclone_env, prefer_link=True)
+
+    export_url = "NONE"
+    if export_resolved is not None:
+        if export_url_override:
+            export_url = normalize_direct_url(export_url_override)
+        else:
+            if not remote_base:
+                raise ALPError("No personal upload remote configured for export file.")
+            remote_export_target = join_remote_path(remote_base, rel_export)
+            emit(f"[ALP] Uploading export asset via rclone -> {remote_export_target}")
+            export_url = upload_via_rclone(
+                export_resolved, remote_export_target, env=rclone_env, prefer_link=True
+            )
+
+    clean_note = note.strip() or "Asset updated."
+    author = detect_author(user_cfg, repo_root)
+    now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    if log_path.is_file():
+        asset_log = parse_log_file(log_path)
+        next_ver = (asset_log.latest.version + 1) if asset_log.latest else 1
+        if rel_export != "NONE":
+            asset_log.target_export_path = rel_export
+        asset_log.last_approver = "PENDING"
+    else:
+        next_ver = 1
+        asset_log = AssetLog(
+            path=log_path,
+            target_raw_path=rel_raw,
+            target_export_path=rel_export,
+            last_approver="PENDING",
+            versions=[],
+        )
+
+    entry = VersionEntry(
+        version=next_ver,
+        date=now_utc,
+        author=author,
+        raw_sha256=raw_sha,
+        export_sha256=export_sha,
+        raw_url=raw_url,
+        export_url=export_url,
+        note=clean_note,
+    )
+    asset_log.versions.insert(0, entry)
+    write_log_file_atomic(asset_log)
+
+    rel_log = log_path
+    try:
+        rel_log = log_path.relative_to(repo_root)
+    except ValueError:
+        pass
+    emit(f"[ALP] Recorded [VERSION: {next_ver}] by {author} in {rel_log}")
+    return {
+        "version": next_ver,
+        "author": author,
+        "raw_sha256": raw_sha,
+        "export_sha256": export_sha,
+        "raw_url": raw_url,
+        "export_url": export_url,
+        "log_path": str(rel_log),
+        "target_raw_path": rel_raw,
+    }
+
+
+def perform_fetch(
+    repo_root: Path,
+    asset_name: str,
+    version: Optional[int] = None,
+    out_dir: Optional[Path] = None,
+    emit: Callable[[str], None] = print,
+) -> Dict[str, Any]:
+    """Core fetch workflow shared by `git alp fetch` and the Web Studio."""
+    proj_cfg = load_project_config(repo_root)
+    user_cfg = load_user_config()
+    log_path = resolve_asset_log(repo_root, proj_cfg["DESIGN_LOG_DIR"], asset_name)
+    asset_log = parse_log_file(log_path)
+
+    if version is not None:
+        matches = [v for v in asset_log.versions if v.version == version]
+        if not matches:
+            raise ALPError(f"Version {version} not found in {log_path}")
+        entry = matches[0]
+    else:
+        entry = asset_log.latest
+        if entry is None:
+            raise ALPError(f"No versions recorded in {log_path}")
+
+    if not entry.raw_url or entry.raw_url == "NONE":
+        raise ALPError(f"Version {entry.version} has no RAW_URL.")
+
+    out_root = out_dir.resolve() if out_dir else (repo_root / DOWNLOADED_ASSETS_DIR)
+    dest_file = validate_safe_rel_path(asset_log.target_raw_path, out_root, label="TARGET_RAW_PATH")
+
+    emit(f"[ALP] Fetching raw asset v{entry.version} -> {dest_file}")
+    env = build_rclone_env(user_cfg, entry.raw_url)
+    verified_sha = download_and_verify(
+        entry.raw_url,
+        dest_file,
+        entry.raw_sha256,
+        label=asset_log.target_raw_path,
+        env=env,
+    )
+    emit(f"[ALP] Verified SHA-256 ({verified_sha[:16]}...) -> {dest_file}")
+    return {
+        "version": entry.version,
+        "verified_sha256": verified_sha,
+        "dest": str(dest_file),
+        "target_raw_path": asset_log.target_raw_path,
+    }
+
+
+def perform_sync(
+    repo_root: Path,
+    force: bool = False,
+    emit: Callable[[str], None] = print,
+    emit_err: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    """Core sync workflow shared by `git alp sync` and the Web Studio."""
+    err_fn = emit_err or (lambda msg: print(msg, file=sys.stderr))
+    proj_cfg = load_project_config(repo_root)
+    user_cfg = load_user_config()
+    log_files = iter_log_files(repo_root, proj_cfg["DESIGN_LOG_DIR"])
+
+    if not log_files:
+        emit("[ALP] No asset logs found to sync.")
+        return {"synced": 0, "skipped": 0, "failed": 0, "results": []}
+
+    synced = 0
+    skipped = 0
+    failed = 0
+    results: List[Dict[str, Any]] = []
+
+    for lf in log_files:
+        asset_log = parse_log_file(lf)
+        entry = asset_log.latest
+        if (
+            entry is None
+            or asset_log.target_export_path == "NONE"
+            or entry.export_url == "NONE"
+            or entry.export_sha256 == "NONE"
+        ):
+            skipped += 1
+            continue
+
+        try:
+            dest_file = validate_safe_rel_path(
+                asset_log.target_export_path, repo_root, label="TARGET_EXPORT_PATH"
+            )
+            expected_sha = validate_sha256_format(entry.export_sha256, label="EXPORT_SHA256")
+            if dest_file.is_file() and not force:
+                if compute_sha256(dest_file) == expected_sha:
+                    emit(f"[ALP] [UP-TO-DATE] {asset_log.target_export_path}")
+                    skipped += 1
+                    results.append({"path": asset_log.target_export_path, "status": "up-to-date"})
+                    continue
+
+            emit(f"[ALP] [SYNC] {asset_log.target_export_path} (v{entry.version})")
+            env = build_rclone_env(user_cfg, entry.export_url)
+            verified = download_and_verify(
+                entry.export_url,
+                dest_file,
+                expected_sha,
+                label=asset_log.target_export_path,
+                env=env,
+            )
+            emit(f"[ALP] [VERIFIED] {asset_log.target_export_path}")
+            synced += 1
+            results.append({
+                "path": asset_log.target_export_path,
+                "status": "synced",
+                "sha256": verified,
+            })
+        except ALPError as exc:
+            err_fn(f"[ALP] [ERROR] {lf.name}: {exc}")
+            failed += 1
+            results.append({"path": asset_log.target_export_path, "status": "failed", "error": str(exc)})
+
+    emit(f"[ALP] Sync summary: {synced} updated, {skipped} skipped, {failed} failed.")
+    return {"synced": synced, "skipped": skipped, "failed": failed, "results": results}
+
+
+def perform_update(
+    repo_root: Path,
+    log_path: Path,
+    actor: Optional[str] = None,
+    force: bool = False,
+    emit: Callable[[str], None] = print,
+) -> Dict[str, Any]:
+    """Core update/vaulting workflow shared by `git alp update` and the Web Studio."""
+    proj_cfg = load_project_config(repo_root)
+    user_cfg = load_user_config()
+    resolved_log = log_path.resolve()
+    asset_log = parse_log_file(resolved_log)
+    entry = asset_log.latest
+    if entry is None:
+        raise ALPError(f"No versions recorded in {resolved_log}")
+
+    resolved_actor = detect_actor(user_cfg, repo_root, explicit=actor)
+    allowed_raw = [
+        normalize_actor_token(a)
+        for a in proj_cfg.get("ALLOWED_ACTORS", "").split(",")
+        if a.strip()
+    ]
+    if allowed_raw and not force and normalize_actor_token(resolved_actor) not in allowed_raw:
+        raise ALPError(
+            f"Unauthorized actor {resolved_actor!r}. Allowed actors in {PROJECT_CONFIG_NAME}: "
+            f"{proj_cfg.get('ALLOWED_ACTORS')}"
+        )
+
+    validate_safe_rel_path(asset_log.target_raw_path, repo_root, label="TARGET_RAW_PATH")
+    if asset_log.target_export_path != "NONE":
+        validate_safe_rel_path(asset_log.target_export_path, repo_root, label="TARGET_EXPORT_PATH")
+
+    max_backups = int(proj_cfg.get("MAX_BACKUPS", str(DEFAULT_MAX_BACKUPS)))
+    raw_remote = proj_cfg.get("RAW_REMOTE", "").strip()
+    export_remote = proj_cfg.get("EXPORT_REMOTE", "").strip()
+    if not raw_remote:
+        raise ALPError("RAW_REMOTE is not configured in .alpconfig.")
+
+    with tempfile.TemporaryDirectory(prefix="alp_update_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        raw_stage = tmp_root / "raw_asset"
+        emit(f"[ALP] Downloading & verifying temporary raw file from {entry.raw_url}...")
+        verified_raw_sha = download_and_verify(
+            entry.raw_url,
+            raw_stage,
+            entry.raw_sha256,
+            label=asset_log.target_raw_path,
+            env=build_rclone_env(user_cfg, entry.raw_url),
+        )
+        emit(f"[ALP] Raw SHA-256 verified: {verified_raw_sha}")
+
+        rotate_remote_backup(raw_remote, asset_log.target_raw_path, max_backups)
+        central_raw_target = join_remote_path(raw_remote, asset_log.target_raw_path)
+        emit(f"[ALP] Vaulting raw file -> {central_raw_target}")
+        new_raw_url = upload_via_rclone(raw_stage, central_raw_target, prefer_link=True)
+        entry.raw_url = new_raw_url
+        entry.raw_sha256 = verified_raw_sha
+
+        if (
+            asset_log.target_export_path != "NONE"
+            and entry.export_url != "NONE"
+            and entry.export_sha256 != "NONE"
+        ):
+            if not export_remote:
+                raise ALPError("EXPORT_REMOTE is not configured in .alpconfig.")
+            export_stage = tmp_root / "export_asset"
+            emit(f"[ALP] Downloading & verifying temporary export file from {entry.export_url}...")
+            verified_export_sha = download_and_verify(
+                entry.export_url,
+                export_stage,
+                entry.export_sha256,
+                label=asset_log.target_export_path,
+                env=build_rclone_env(user_cfg, entry.export_url),
+            )
+            emit(f"[ALP] Export SHA-256 verified: {verified_export_sha}")
+
+            rotate_remote_backup(export_remote, asset_log.target_export_path, max_backups)
+            central_export_target = join_remote_path(export_remote, asset_log.target_export_path)
+            emit(f"[ALP] Vaulting export file -> {central_export_target}")
+            new_export_url = upload_via_rclone(export_stage, central_export_target, prefer_link=True)
+            entry.export_url = new_export_url
+            entry.export_sha256 = verified_export_sha
+
+    approver_handle = (
+        resolved_actor
+        if resolved_actor.startswith("@") or "[bot]" in resolved_actor
+        else f"@{resolved_actor}"
+    )
+    asset_log.last_approver = approver_handle
+    write_log_file_atomic(asset_log)
+    emit(f"[ALP] Updated {resolved_log} with permanent central links (LAST_APPROVER: {approver_handle}).")
+    return {
+        "version": entry.version,
+        "last_approver": approver_handle,
+        "raw_url": entry.raw_url,
+        "export_url": entry.export_url,
+        "log_path": str(resolved_log),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -736,7 +1179,6 @@ def cmd_setup(args: argparse.Namespace) -> int:
     except ValueError as exc:
         raise ALPError(f"MAX_BACKUPS must be a non-negative integer, got: {max_backups!r}") from exc
 
-    # Ensure design-log directory itself is safe
     validate_safe_rel_path(log_dir, repo_root, label="DESIGN_LOG_DIR")
     (repo_root / log_dir).mkdir(parents=True, exist_ok=True)
 
@@ -790,152 +1232,32 @@ def cmd_config(args: argparse.Namespace) -> int:
     if args.show or not changed:
         cfg_path = get_user_config_path()
         print(f"ALP User Config ({cfg_path}):")
-        tok = cfg.get("PERSONAL_TOKEN", "")
-        masked = f"{'*' * max(4, len(tok) - 4)}{tok[-4:]}" if tok else "(not set)"
-        print(f"  PERSONAL_TOKEN:    {masked}")
+        print(f"  PERSONAL_TOKEN:    {mask_secret(cfg.get('PERSONAL_TOKEN', ''))}")
         print(f"  PERSONAL_REMOTE:   {cfg.get('PERSONAL_REMOTE') or '(not set)'}")
         print(f"  PERSONAL_PROVIDER: {cfg.get('PERSONAL_PROVIDER') or 'dropbox'}")
         print(f"  GITHUB_USERNAME:   {cfg.get('GITHUB_USERNAME') or '(not set)'}")
     return 0
 
 
-def resolve_push_remote(
-    explicit_remote: Optional[str],
-    user_cfg: Dict[str, str],
-    proj_cfg: Dict[str, str],
-) -> Optional[str]:
-    if explicit_remote:
-        return explicit_remote.strip()
-    if user_cfg.get("PERSONAL_REMOTE", "").strip():
-        return user_cfg["PERSONAL_REMOTE"].strip()
-    if user_cfg.get("PERSONAL_TOKEN", "").strip():
-        return "alppersonal:alp-staging"
-    if proj_cfg.get("DEFAULT_PERSONAL_REMOTE", "").strip():
-        return proj_cfg["DEFAULT_PERSONAL_REMOTE"].strip()
-    return None
-
-
 def cmd_push(args: argparse.Namespace) -> int:
     """Hash raw/export files, upload to personal storage via rclone, and record new version in .log."""
     repo_root = find_repo_root()
-    proj_cfg = load_project_config(repo_root)
-    user_cfg = load_user_config()
-    log_dir_name = proj_cfg["DESIGN_LOG_DIR"]
-
-    raw_file = Path(args.raw_file).resolve()
-    if not raw_file.is_file():
-        raise ALPError(f"Raw asset file not found: {args.raw_file}")
-
-    try:
-        rel_raw = raw_file.relative_to(repo_root).as_posix()
-    except ValueError:
-        # File outside repo root: store under its filename unless --raw-target is provided
-        rel_raw = raw_file.name
-    if args.raw_target:
-        rel_raw = args.raw_target
-    validate_safe_rel_path(rel_raw, repo_root, label="TARGET_RAW_PATH")
-
-    export_file: Optional[Path] = None
-    rel_export = "NONE"
-    if args.export_file:
-        export_file = Path(args.export_file).resolve()
-        if not export_file.is_file():
-            raise ALPError(f"Export asset file not found: {args.export_file}")
-        try:
-            rel_export = export_file.relative_to(repo_root).as_posix()
-        except ValueError:
-            rel_export = export_file.name
-        validate_safe_rel_path(rel_export, repo_root, label="TARGET_EXPORT_PATH")
-
-    log_path = (
-        Path(args.log).resolve()
-        if args.log
-        else (repo_root / log_dir_name / f"{rel_raw}.log")
+    note = args.note or input("[?] Enter change description (NOTE): ").strip()
+    result = perform_push(
+        repo_root=repo_root,
+        raw_file=Path(args.raw_file),
+        export_file=Path(args.export_file) if args.export_file else None,
+        note=note,
+        log_override=Path(args.log) if args.log else None,
+        raw_target=args.raw_target,
+        remote=args.remote,
+        raw_url_override=args.raw_url,
+        export_url_override=args.export_url,
     )
-
-    print(f"[ALP] Computing SHA-256 for {raw_file.name}...")
-    raw_sha = compute_sha256(raw_file)
-    export_sha = compute_sha256(export_file) if export_file else "NONE"
-    print(f"[ALP] RAW_SHA256:    {raw_sha}")
-    if export_file:
-        print(f"[ALP] EXPORT_SHA256: {export_sha}")
-
-    remote_base = resolve_push_remote(args.remote, user_cfg, proj_cfg)
-    rclone_env = build_rclone_env(user_cfg, remote_base)
-
-    if args.raw_url:
-        raw_url = normalize_direct_url(args.raw_url)
-    else:
-        if not remote_base:
-            raise ALPError(
-                "No personal upload remote or token configured.\n"
-                "Run `git alp config --token` or `git alp config --remote <remote:path>`, "
-                "or pass `--remote` / `--raw-url`."
-            )
-        remote_raw_target = join_remote_path(remote_base, rel_raw)
-        print(f"[ALP] Uploading raw asset via rclone -> {remote_raw_target}")
-        raw_url = upload_via_rclone(raw_file, remote_raw_target, env=rclone_env, prefer_link=True)
-
-    export_url = "NONE"
-    if export_file:
-        if args.export_url:
-            export_url = normalize_direct_url(args.export_url)
-        else:
-            if not remote_base:
-                raise ALPError("No personal upload remote configured for export file.")
-            remote_export_target = join_remote_path(remote_base, rel_export)
-            print(f"[ALP] Uploading export asset via rclone -> {remote_export_target}")
-            export_url = upload_via_rclone(
-                export_file, remote_export_target, env=rclone_env, prefer_link=True
-            )
-
-    note = args.note
-    if not note:
-        note = input("[?] Enter change description (NOTE): ").strip()
-    if not note:
-        note = "Asset updated."
-
-    author = detect_author(user_cfg, repo_root)
-    now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-
-    if log_path.is_file():
-        asset_log = parse_log_file(log_path)
-        next_ver = (asset_log.latest.version + 1) if asset_log.latest else 1
-        if rel_export != "NONE":
-            asset_log.target_export_path = rel_export
-        asset_log.last_approver = "PENDING"
-    else:
-        next_ver = 1
-        asset_log = AssetLog(
-            path=log_path,
-            target_raw_path=rel_raw,
-            target_export_path=rel_export,
-            last_approver="PENDING",
-            versions=[],
-        )
-
-    asset_log.versions.insert(
-        0,
-        VersionEntry(
-            version=next_ver,
-            date=now_utc,
-            author=author,
-            raw_sha256=raw_sha,
-            export_sha256=export_sha,
-            raw_url=raw_url,
-            export_url=export_url,
-            note=note,
-        ),
+    print(
+        f"[ALP] Next step: git add {result['log_path']} && "
+        f"git commit -m \"assets: update {Path(args.raw_file).name} (v{result['version']})\""
     )
-    write_log_file_atomic(asset_log)
-
-    rel_log = log_path
-    try:
-        rel_log = log_path.relative_to(repo_root)
-    except ValueError:
-        pass
-    print(f"[ALP] Recorded [VERSION: {next_ver}] by {author} in {rel_log}")
-    print(f"[ALP] Next step: git add {rel_log} && git commit -m \"assets: update {raw_file.name} (v{next_ver})\"")
     return 0
 
 
@@ -1018,227 +1340,1147 @@ def cmd_status(_args: argparse.Namespace) -> int:
     return 0
 
 
-def resolve_asset_log(repo_root: Path, log_dir_name: str, query: str) -> Path:
-    """Locate a .log file by exact path, relative asset id, or unique basename."""
-    direct = Path(query)
-    if direct.is_file():
-        return direct.resolve()
-
-    log_root = (repo_root / log_dir_name).resolve()
-    candidate_rel = query if query.endswith(".log") else f"{query}.log"
-    if (log_root / candidate_rel).is_file():
-        return (log_root / candidate_rel).resolve()
-
-    all_logs = iter_log_files(repo_root, log_dir_name)
-    q_norm = query.rstrip("/")
-    matches: List[Path] = []
-    for lf in all_logs:
-        rel = lf.resolve().relative_to(log_root).as_posix()
-        rel_no_log = rel[:-4] if rel.endswith(".log") else rel
-        name_no_log = lf.name[:-4] if lf.name.endswith(".log") else lf.name
-        stem_no_ext = Path(name_no_log).stem
-        parsed = parse_log_file(lf)
-        if q_norm in {
-            rel,
-            rel_no_log,
-            lf.name,
-            name_no_log,
-            stem_no_ext,
-            parsed.target_raw_path,
-            Path(parsed.target_raw_path).name,
-            Path(parsed.target_raw_path).stem,
-        }:
-            matches.append(lf)
-
-    if not matches:
-        raise ALPError(f"Asset '{query}' not found in {log_root}.")
-    if len(matches) > 1:
-        options = "\n  - ".join(m.resolve().relative_to(log_root).as_posix() for m in matches)
-        raise ALPError(f"Asset query '{query}' is ambiguous. Matches:\n  - {options}")
-    return matches[0]
-
-
 def cmd_fetch(args: argparse.Namespace) -> int:
     """Download raw asset into Downloaded_Assets/ with strict path safety and SHA-256 check."""
     repo_root = find_repo_root()
-    proj_cfg = load_project_config(repo_root)
-    user_cfg = load_user_config()
-    log_path = resolve_asset_log(repo_root, proj_cfg["DESIGN_LOG_DIR"], args.asset_name)
-    asset_log = parse_log_file(log_path)
-
-    if args.version is not None:
-        matches = [v for v in asset_log.versions if v.version == args.version]
-        if not matches:
-            raise ALPError(f"Version {args.version} not found in {log_path}")
-        entry = matches[0]
-    else:
-        entry = asset_log.latest
-        if entry is None:
-            raise ALPError(f"No versions recorded in {log_path}")
-
-    if not entry.raw_url or entry.raw_url == "NONE":
-        raise ALPError(f"Version {entry.version} has no RAW_URL.")
-
-    out_root = Path(args.out_dir).resolve() if args.out_dir else (repo_root / DOWNLOADED_ASSETS_DIR)
-    dest_file = validate_safe_rel_path(asset_log.target_raw_path, out_root, label="TARGET_RAW_PATH")
-
-    print(f"[ALP] Fetching raw asset v{entry.version} -> {dest_file}")
-    env = build_rclone_env(user_cfg, entry.raw_url)
-    verified_sha = download_and_verify(
-        entry.raw_url,
-        dest_file,
-        entry.raw_sha256,
-        label=asset_log.target_raw_path,
-        env=env,
+    perform_fetch(
+        repo_root=repo_root,
+        asset_name=args.asset_name,
+        version=args.version,
+        out_dir=Path(args.out_dir) if args.out_dir else None,
     )
-    print(f"[ALP] Verified SHA-256 ({verified_sha[:16]}...) -> {dest_file}")
     return 0
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
     """Recursively scan design-log/ and bulk-sync lightweight exported assets with SHA-256 verification."""
     repo_root = find_repo_root()
-    proj_cfg = load_project_config(repo_root)
-    user_cfg = load_user_config()
-    log_files = iter_log_files(repo_root, proj_cfg["DESIGN_LOG_DIR"])
-
-    if not log_files:
-        print("[ALP] No asset logs found to sync.")
-        return 0
-
-    synced = 0
-    skipped = 0
-    failed = 0
-
-    for lf in log_files:
-        asset_log = parse_log_file(lf)
-        entry = asset_log.latest
-        if (
-            entry is None
-            or asset_log.target_export_path == "NONE"
-            or entry.export_url == "NONE"
-            or entry.export_sha256 == "NONE"
-        ):
-            skipped += 1
-            continue
-
-        try:
-            dest_file = validate_safe_rel_path(
-                asset_log.target_export_path, repo_root, label="TARGET_EXPORT_PATH"
-            )
-            expected_sha = validate_sha256_format(entry.export_sha256, label="EXPORT_SHA256")
-            if dest_file.is_file() and not args.force:
-                if compute_sha256(dest_file) == expected_sha:
-                    print(f"[ALP] [UP-TO-DATE] {asset_log.target_export_path}")
-                    skipped += 1
-                    continue
-
-            print(f"[ALP] [SYNC] {asset_log.target_export_path} (v{entry.version})")
-            env = build_rclone_env(user_cfg, entry.export_url)
-            download_and_verify(
-                entry.export_url,
-                dest_file,
-                expected_sha,
-                label=asset_log.target_export_path,
-                env=env,
-            )
-            print(f"[ALP] [VERIFIED] {asset_log.target_export_path}")
-            synced += 1
-        except ALPError as exc:
-            print(f"[ALP] [ERROR] {lf.name}: {exc}", file=sys.stderr)
-            failed += 1
-
-    print(f"[ALP] Sync summary: {synced} updated, {skipped} skipped, {failed} failed.")
-    return 1 if failed > 0 else 0
+    summary = perform_sync(repo_root=repo_root, force=args.force)
+    return 1 if summary["failed"] > 0 else 0
 
 
 def cmd_update(args: argparse.Namespace) -> int:
-    """
-    Manual vaulting pipeline for teams without GitHub Actions:
-    Verify temp downloads -> rotate <= MAX_BACKUPS in tmp/ -> upload to central Dropbox/S3
-    -> replace temp links with permanent links & update LAST_APPROVER.
-    """
+    """Manual vaulting pipeline for teams without GitHub Actions."""
     repo_root = find_repo_root()
-    proj_cfg = load_project_config(repo_root)
-    user_cfg = load_user_config()
-    log_path = Path(args.log_file).resolve()
-    asset_log = parse_log_file(log_path)
-    entry = asset_log.latest
-    if entry is None:
-        raise ALPError(f"No versions recorded in {log_path}")
-
-    actor = detect_actor(user_cfg, repo_root, explicit=args.actor)
-    allowed_raw = [
-        normalize_actor_token(a)
-        for a in proj_cfg.get("ALLOWED_ACTORS", "").split(",")
-        if a.strip()
-    ]
-    if allowed_raw and not args.force and normalize_actor_token(actor) not in allowed_raw:
-        raise ALPError(
-            f"Unauthorized actor {actor!r}. Allowed actors in {PROJECT_CONFIG_NAME}: "
-            f"{proj_cfg.get('ALLOWED_ACTORS')}"
-        )
-
-    validate_safe_rel_path(asset_log.target_raw_path, repo_root, label="TARGET_RAW_PATH")
-    if asset_log.target_export_path != "NONE":
-        validate_safe_rel_path(asset_log.target_export_path, repo_root, label="TARGET_EXPORT_PATH")
-
-    max_backups = int(proj_cfg.get("MAX_BACKUPS", str(DEFAULT_MAX_BACKUPS)))
-    raw_remote = proj_cfg.get("RAW_REMOTE", "").strip()
-    export_remote = proj_cfg.get("EXPORT_REMOTE", "").strip()
-    if not raw_remote:
-        raise ALPError("RAW_REMOTE is not configured in .alpconfig.")
-
-    with tempfile.TemporaryDirectory(prefix="alp_update_") as tmp_dir:
-        tmp_root = Path(tmp_dir)
-        raw_stage = tmp_root / "raw_asset"
-        print(f"[ALP] Downloading & verifying temporary raw file from {entry.raw_url}...")
-        verified_raw_sha = download_and_verify(
-            entry.raw_url,
-            raw_stage,
-            entry.raw_sha256,
-            label=asset_log.target_raw_path,
-            env=build_rclone_env(user_cfg, entry.raw_url),
-        )
-        print(f"[ALP] Raw SHA-256 verified: {verified_raw_sha}")
-
-        rotate_remote_backup(raw_remote, asset_log.target_raw_path, max_backups)
-        central_raw_target = join_remote_path(raw_remote, asset_log.target_raw_path)
-        print(f"[ALP] Vaulting raw file -> {central_raw_target}")
-        new_raw_url = upload_via_rclone(raw_stage, central_raw_target, prefer_link=True)
-        entry.raw_url = new_raw_url
-        entry.raw_sha256 = verified_raw_sha
-
-        if (
-            asset_log.target_export_path != "NONE"
-            and entry.export_url != "NONE"
-            and entry.export_sha256 != "NONE"
-        ):
-            if not export_remote:
-                raise ALPError("EXPORT_REMOTE is not configured in .alpconfig.")
-            export_stage = tmp_root / "export_asset"
-            print(f"[ALP] Downloading & verifying temporary export file from {entry.export_url}...")
-            verified_export_sha = download_and_verify(
-                entry.export_url,
-                export_stage,
-                entry.export_sha256,
-                label=asset_log.target_export_path,
-                env=build_rclone_env(user_cfg, entry.export_url),
-            )
-            print(f"[ALP] Export SHA-256 verified: {verified_export_sha}")
-
-            rotate_remote_backup(export_remote, asset_log.target_export_path, max_backups)
-            central_export_target = join_remote_path(export_remote, asset_log.target_export_path)
-            print(f"[ALP] Vaulting export file -> {central_export_target}")
-            new_export_url = upload_via_rclone(export_stage, central_export_target, prefer_link=True)
-            entry.export_url = new_export_url
-            entry.export_sha256 = verified_export_sha
-
-    approver_handle = actor if actor.startswith("@") or "[bot]" in actor else f"@{actor}"
-    asset_log.last_approver = approver_handle
-    write_log_file_atomic(asset_log)
-    print(f"[ALP] Updated {log_path} with permanent central links (LAST_APPROVER: {approver_handle}).")
+    perform_update(
+        repo_root=repo_root,
+        log_path=Path(args.log_file),
+        actor=args.actor,
+        force=args.force,
+    )
     return 0
+
+
+# ---------------------------------------------------------------------------
+# Web Studio Server & Self-Contained SPA (`git alp gui`)
+# ---------------------------------------------------------------------------
+
+
+class ALPStudioState:
+    """Thread-safe server state backing the local ALP Studio Web GUI."""
+
+    def __init__(self, initial_root: Path) -> None:
+        self.lock = threading.RLock()
+        self.repo_root = initial_root.resolve()
+        self.audit_entries: List[Dict[str, Any]] = []
+
+    def add_audit(self, command: str, ok: bool, output: str) -> Dict[str, Any]:
+        entry = {
+            "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S UTC"),
+            "command": command,
+            "ok": ok,
+            "output": output.strip() or ("Completed successfully." if ok else "Failed."),
+        }
+        with self.lock:
+            self.audit_entries.insert(0, entry)
+            self.audit_entries = self.audit_entries[:60]
+        return entry
+
+    def _safe_preview_path(self, asset_log: AssetLog) -> Optional[Path]:
+        if asset_log.target_export_path == "NONE":
+            return None
+        try:
+            dest = validate_safe_rel_path(
+                asset_log.target_export_path, self.repo_root, label="TARGET_EXPORT_PATH"
+            )
+        except ALPError:
+            return None
+        if dest.is_file() and dest.suffix.lower() in SAFE_PREVIEW_EXTS:
+            return dest
+        return None
+
+    def _serialize_asset(self, lf: Path, log_root: Path) -> Dict[str, Any]:
+        parsed = parse_log_file(lf)
+        # Enforce path traversal safety even when inspecting untrusted remote repositories
+        validate_safe_rel_path(parsed.target_raw_path, self.repo_root, label="TARGET_RAW_PATH")
+        if parsed.target_export_path != "NONE":
+            validate_safe_rel_path(
+                parsed.target_export_path, self.repo_root, label="TARGET_EXPORT_PATH"
+            )
+
+        rel_id = lf.resolve().relative_to(log_root).as_posix()
+        asset_id = rel_id[:-4] if rel_id.endswith(".log") else rel_id
+        folder = Path(asset_id).parent.as_posix()
+        if folder == ".":
+            folder = ""
+
+        preview_file = self._safe_preview_path(parsed)
+        latest = parsed.latest
+        return {
+            "id": asset_id,
+            "name": Path(parsed.target_raw_path).name,
+            "ext": Path(parsed.target_raw_path).suffix.lower(),
+            "folder": folder,
+            "log_rel_path": lf.resolve().relative_to(self.repo_root).as_posix(),
+            "target_raw_path": parsed.target_raw_path,
+            "target_export_path": parsed.target_export_path,
+            "last_approver": parsed.last_approver,
+            "has_local_preview": preview_file is not None,
+            "preview_url": f"/api/preview?id={urllib.parse.quote(asset_id)}" if preview_file else None,
+            "latest": dataclasses.asdict(latest) if latest else None,
+            "versions": [dataclasses.asdict(v) for v in parsed.versions],
+        }
+
+    def build_state_snapshot(self) -> Dict[str, Any]:
+        with self.lock:
+            root = self.repo_root
+            audits = list(self.audit_entries)
+
+        proj_cfg = load_project_config(root)
+        log_dir_name = proj_cfg["DESIGN_LOG_DIR"]
+        log_root = (root / log_dir_name).resolve()
+        assets: List[Dict[str, Any]] = []
+        contributor_counts: Dict[str, int] = {}
+        total_versions = 0
+
+        for lf in iter_log_files(root, log_dir_name):
+            try:
+                item = self._serialize_asset(lf, log_root)
+            except ALPError:
+                continue
+            assets.append(item)
+            total_versions += len(item["versions"])
+            for v in item["versions"]:
+                author = v.get("author") or "unknown"
+                contributor_counts[author] = contributor_counts.get(author, 0) + 1
+
+        contributors = [
+            {"author": k, "contributions": v}
+            for k, v in sorted(contributor_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
+        return {
+            "repo_label": root.name,
+            "config": proj_cfg,
+            "assets": assets,
+            "total_versions": total_versions,
+            "contributors": contributors,
+            "audit": audits,
+        }
+
+
+def make_alp_handler(state: ALPStudioState) -> type[http.server.BaseHTTPRequestHandler]:
+    """Create a thread-safe HTTP request handler bound to `state`."""
+
+    class ALPRequestHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            # Keep terminal quiet unless needed
+            return
+
+        def _send_headers(self, status: int, content_type: str, length: int) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(length))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+
+        def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self._send_headers(status, "application/json; charset=utf-8", len(body))
+            self.wfile.write(body)
+
+        def _send_html(self, html_text: str) -> None:
+            body = html_text.encode("utf-8")
+            self._send_headers(200, "text/html; charset=utf-8", len(body))
+            self.wfile.write(body)
+
+        def _read_json_body(self, max_bytes: int = 64 * 1024 * 1024) -> Dict[str, Any]:
+            raw_len = self.headers.get("Content-Length", "0")
+            try:
+                length = int(raw_len)
+            except ValueError as exc:
+                raise ALPError("Invalid Content-Length header.") from exc
+            if length < 0 or length > max_bytes:
+                raise ALPError("Request payload too large.")
+            if length == 0:
+                return {}
+            raw = self.rfile.read(length)
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except Exception as exc:
+                raise ALPError("Invalid JSON request body.") from exc
+            if not isinstance(data, dict):
+                raise ALPError("JSON body must be an object.")
+            return data
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            try:
+                if parsed.path == "/":
+                    self._send_html(ALP_STUDIO_HTML)
+                    return
+
+                if parsed.path == "/api/state":
+                    self._send_json(200, {"ok": True, **state.build_state_snapshot()})
+                    return
+
+                if parsed.path == "/api/asset":
+                    asset_id = (qs.get("id") or [""])[0]
+                    if not asset_id:
+                        raise ALPError("Missing `id` query parameter.")
+                    with state.lock:
+                        root = state.repo_root
+                    proj_cfg = load_project_config(root)
+                    log_root = (root / proj_cfg["DESIGN_LOG_DIR"]).resolve()
+                    log_path = resolve_asset_log(root, proj_cfg["DESIGN_LOG_DIR"], asset_id)
+                    item = state._serialize_asset(log_path, log_root)
+                    item["raw_log_text"] = log_path.read_text(encoding="utf-8")
+                    self._send_json(200, {"ok": True, "asset": item})
+                    return
+
+                if parsed.path == "/api/preview":
+                    asset_id = (qs.get("id") or [""])[0]
+                    if not asset_id:
+                        self._send_json(400, {"ok": False, "error": "Missing id parameter."})
+                        return
+                    with state.lock:
+                        root = state.repo_root
+                    proj_cfg = load_project_config(root)
+                    log_path = resolve_asset_log(root, proj_cfg["DESIGN_LOG_DIR"], asset_id)
+                    parsed_log = parse_log_file(log_path)
+                    preview_file = state._safe_preview_path(parsed_log)
+                    if preview_file is None:
+                        self._send_json(404, {"ok": False, "error": "No safe local image preview available."})
+                        return
+                    data = preview_file.read_bytes()
+                    ctype, _ = mimetypes.guess_type(str(preview_file))
+                    self._send_headers(200, ctype or "application/octet-stream", len(data))
+                    self.wfile.write(data)
+                    return
+
+                if parsed.path == "/api/settings":
+                    with state.lock:
+                        root = state.repo_root
+                    proj_cfg = load_project_config(root)
+                    user_cfg = load_user_config()
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "project": proj_cfg,
+                            "user": {
+                                "has_token": bool(user_cfg.get("PERSONAL_TOKEN")),
+                                "masked_token": mask_secret(user_cfg.get("PERSONAL_TOKEN", "")),
+                                "PERSONAL_REMOTE": user_cfg.get("PERSONAL_REMOTE", ""),
+                                "PERSONAL_PROVIDER": user_cfg.get("PERSONAL_PROVIDER", "dropbox"),
+                                "GITHUB_USERNAME": user_cfg.get("GITHUB_USERNAME", ""),
+                            },
+                        },
+                    )
+                    return
+
+                self._send_json(404, {"ok": False, "error": f"Unknown endpoint: {parsed.path}"})
+            except ALPError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": f"Internal error: {exc}"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            try:
+                body = self._read_json_body()
+
+                if parsed.path == "/api/fetch":
+                    asset_id = str(body.get("id", "")).strip()
+                    if not asset_id:
+                        raise ALPError("Missing `id` in request.")
+                    version = body.get("version")
+                    ver_int = int(version) if version is not None else None
+                    cmd_str = f"git alp fetch {asset_id}" + (f" --version {ver_int}" if ver_int else "")
+                    logs: List[str] = []
+                    with state.lock:
+                        root = state.repo_root
+                    try:
+                        res = perform_fetch(root, asset_id, version=ver_int, emit=logs.append)
+                        audit = state.add_audit(cmd_str, True, "\n".join(logs))
+                        self._send_json(200, {"ok": True, **res, "command": cmd_str, "audit": audit})
+                    except ALPError as exc:
+                        state.add_audit(cmd_str, False, "\n".join([*logs, str(exc)]))
+                        raise
+                    return
+
+                if parsed.path == "/api/sync":
+                    force = bool(body.get("force", False))
+                    cmd_str = "git alp sync" + (" --force" if force else "")
+                    logs = []
+                    with state.lock:
+                        root = state.repo_root
+                    summary = perform_sync(root, force=force, emit=logs.append, emit_err=logs.append)
+                    ok = summary["failed"] == 0
+                    audit = state.add_audit(cmd_str, ok, "\n".join(logs))
+                    self._send_json(200 if ok else 400, {"ok": ok, **summary, "command": cmd_str, "audit": audit})
+                    return
+
+                if parsed.path == "/api/update":
+                    asset_id = str(body.get("id", "")).strip()
+                    if not asset_id:
+                        raise ALPError("Missing `id` in request.")
+                    actor = str(body.get("actor", "")).strip() or None
+                    force = bool(body.get("force", False))
+                    with state.lock:
+                        root = state.repo_root
+                    proj_cfg = load_project_config(root)
+                    log_path = resolve_asset_log(root, proj_cfg["DESIGN_LOG_DIR"], asset_id)
+                    rel_log = log_path.relative_to(root).as_posix()
+                    cmd_str = f"git alp update {rel_log}" + (f" --actor {actor}" if actor else "")
+                    logs = []
+                    try:
+                        res = perform_update(root, log_path, actor=actor, force=force, emit=logs.append)
+                        audit = state.add_audit(cmd_str, True, "\n".join(logs))
+                        self._send_json(200, {"ok": True, **res, "command": cmd_str, "audit": audit})
+                    except ALPError as exc:
+                        state.add_audit(cmd_str, False, "\n".join([*logs, str(exc)]))
+                        raise
+                    return
+
+                if parsed.path == "/api/push":
+                    with state.lock:
+                        root = state.repo_root
+                    note = str(body.get("note", "")).strip()
+                    raw_target = str(body.get("raw_target", "")).strip() or None
+                    remote = str(body.get("remote", "")).strip() or None
+                    raw_url = str(body.get("raw_url", "")).strip() or None
+                    export_url = str(body.get("export_url", "")).strip() or None
+                    logs = []
+
+                    with tempfile.TemporaryDirectory(prefix="alp_web_push_") as stage_dir:
+                        stage = Path(stage_dir)
+                        raw_b64 = body.get("raw_content_b64")
+                        raw_path_str = str(body.get("raw_path", "")).strip()
+                        if raw_b64:
+                            raw_fname = Path(str(body.get("raw_filename", "")).strip()).name
+                            if not raw_fname or raw_fname in {".", ".."}:
+                                raise ALPError("Invalid uploaded raw filename.")
+                            raw_file = stage / raw_fname
+                            raw_file.write_bytes(base64.b64decode(raw_b64, validate=True))
+                            if not raw_target:
+                                raw_target = raw_fname
+                        elif raw_path_str:
+                            raw_file = validate_safe_rel_path(raw_path_str, root, label="raw_path")
+                        else:
+                            raise ALPError("Provide either an uploaded raw file or a workspace `raw_path`.")
+
+                        export_file: Optional[Path] = None
+                        export_target: Optional[str] = str(body.get("export_target", "")).strip() or None
+                        export_b64 = body.get("export_content_b64")
+                        export_path_str = str(body.get("export_path", "")).strip()
+                        if export_b64:
+                            exp_fname = Path(str(body.get("export_filename", "")).strip()).name
+                            if not exp_fname or exp_fname in {".", ".."}:
+                                raise ALPError("Invalid uploaded export filename.")
+                            export_file = stage / exp_fname
+                            export_file.write_bytes(base64.b64decode(export_b64, validate=True))
+                            if not export_target:
+                                export_target = exp_fname
+                        elif export_path_str:
+                            export_file = validate_safe_rel_path(export_path_str, root, label="export_path")
+
+                        cmd_str = f"git alp push {raw_target or raw_file.name}" + (
+                            f" {export_target or export_file.name}" if export_file else ""
+                        )
+                        try:
+                            res = perform_push(
+                                repo_root=root,
+                                raw_file=raw_file,
+                                export_file=export_file,
+                                note=note,
+                                raw_target=raw_target,
+                                export_target=export_target,
+                                remote=remote,
+                                raw_url_override=raw_url,
+                                export_url_override=export_url,
+                                emit=logs.append,
+                            )
+                            audit = state.add_audit(cmd_str, True, "\n".join(logs))
+                            self._send_json(200, {"ok": True, **res, "command": cmd_str, "audit": audit})
+                        except ALPError as exc:
+                            state.add_audit(cmd_str, False, "\n".join([*logs, str(exc)]))
+                            raise
+                    return
+
+                if parsed.path == "/api/settings":
+                    with state.lock:
+                        root = state.repo_root
+                    proj_in = body.get("project")
+                    user_in = body.get("user")
+                    logs = []
+
+                    if isinstance(proj_in, dict):
+                        cur = load_project_config(root)
+                        log_dir = str(proj_in.get("DESIGN_LOG_DIR", cur["DESIGN_LOG_DIR"])).strip()
+                        validate_safe_rel_path(log_dir, root, label="DESIGN_LOG_DIR")
+                        max_b = int(proj_in.get("MAX_BACKUPS", cur["MAX_BACKUPS"]))
+                        if max_b < 0:
+                            raise ALPError("MAX_BACKUPS must be >= 0.")
+                        values = {
+                            "DESIGN_LOG_DIR": log_dir,
+                            "MAX_BACKUPS": str(max_b),
+                            "ALLOWED_ACTORS": str(proj_in.get("ALLOWED_ACTORS", cur["ALLOWED_ACTORS"])).strip(),
+                            "RAW_REMOTE": str(proj_in.get("RAW_REMOTE", cur["RAW_REMOTE"])).strip(),
+                            "EXPORT_REMOTE": str(proj_in.get("EXPORT_REMOTE", cur["EXPORT_REMOTE"])).strip(),
+                            "DEFAULT_PERSONAL_REMOTE": str(
+                                proj_in.get("DEFAULT_PERSONAL_REMOTE", cur["DEFAULT_PERSONAL_REMOTE"])
+                            ).strip(),
+                        }
+                        (root / log_dir).mkdir(parents=True, exist_ok=True)
+                        write_kv_file(
+                            root / PROJECT_CONFIG_NAME,
+                            "# Asset Ledger Protocol (ALP) Project Configuration",
+                            values,
+                        )
+                        logs.append(f"Saved project config to {PROJECT_CONFIG_NAME}")
+
+                    if isinstance(user_in, dict):
+                        ucfg = load_user_config()
+                        if str(user_in.get("PERSONAL_TOKEN", "")).strip():
+                            ucfg["PERSONAL_TOKEN"] = str(user_in["PERSONAL_TOKEN"]).strip()
+                        if "PERSONAL_REMOTE" in user_in:
+                            ucfg["PERSONAL_REMOTE"] = str(user_in["PERSONAL_REMOTE"]).strip()
+                        if "PERSONAL_PROVIDER" in user_in:
+                            ucfg["PERSONAL_PROVIDER"] = str(user_in["PERSONAL_PROVIDER"]).strip().lower()
+                        if "GITHUB_USERNAME" in user_in:
+                            handle = str(user_in["GITHUB_USERNAME"]).strip()
+                            if handle and not handle.startswith("@"):
+                                handle = f"@{handle}"
+                            ucfg["GITHUB_USERNAME"] = handle
+                        cfg_path = save_user_config(ucfg)
+                        logs.append(f"Saved user credentials securely to {cfg_path} (mode 0600)")
+
+                    audit = state.add_audit("git alp setup / config", True, "\n".join(logs) or "No changes.")
+                    self._send_json(200, {"ok": True, "audit": audit})
+                    return
+
+                self._send_json(404, {"ok": False, "error": f"Unknown endpoint: {parsed.path}"})
+            except ALPError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": f"Internal error: {exc}"})
+
+    return ALPRequestHandler
+
+
+class _ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def start_gui_server(
+    repo_root: Path,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+) -> Tuple[_ReusableThreadingHTTPServer, ALPStudioState]:
+    """Instantiate ALPStudioState and ThreadingHTTPServer (usable directly in tests)."""
+    state = ALPStudioState(repo_root)
+    server = _ReusableThreadingHTTPServer((host, port), make_alp_handler(state))
+    return server, state
+
+
+def cmd_gui(args: argparse.Namespace) -> int:
+    """Launch the zero-bloat ALP Studio Web GUI."""
+    repo_root = find_repo_root()
+    server, state = start_gui_server(
+        repo_root=repo_root,
+        host=args.host,
+        port=args.port,
+    )
+    actual_port = server.server_address[1]
+    display_host = "127.0.0.1" if args.host == "0.0.0.0" else args.host
+    url = f"http://{display_host}:{actual_port}"
+    print(f"[ALP] ALP Studio Web GUI running at {url} [Local Workspace: {repo_root}]")
+    print("[ALP] Press Ctrl+C to stop the server.")
+
+    if not args.no_browser:
+        def _open_browser() -> None:
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass
+        threading.Timer(0.35, _open_browser).start()
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[ALP] Shutting down ALP Studio Web GUI...")
+    finally:
+        server.server_close()
+    return 0
+
+
+ALP_STUDIO_HTML = r"""<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ALP Studio — Asset Ledger Protocol</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --surface: #12192e;
+    --surface-2: #19223d;
+    --border: #263253;
+    --text: #e8eefc;
+    --muted: #93a3c8;
+    --accent: #6366f1;
+    --accent-hover: #7c7ff6;
+    --ok: #10b981;
+    --warn: #f59e0b;
+    --err: #ef4444;
+    --shadow: 0 12px 32px rgba(0,0,0,0.35);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, sans-serif;
+  }
+  html[data-theme="light"] {
+    --bg: #f4f6fb;
+    --surface: #ffffff;
+    --surface-2: #eef2fa;
+    --border: #d7dfef;
+    --text: #131c31;
+    --muted: #5a6989;
+    --accent: #4f46e5;
+    --accent-hover: #4338ca;
+    --ok: #059669;
+    --warn: #d97706;
+    --err: #dc2626;
+    --shadow: 0 10px 26px rgba(15, 23, 42, 0.08);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: var(--sans); background: var(--bg); color: var(--text);
+    line-height: 1.45; min-height: 100vh; display: flex; flex-direction: column;
+  }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  .topbar {
+    position: sticky; top: 0; z-index: 30;
+    background: var(--surface); border-bottom: 1px solid var(--border);
+    padding: 12px 20px; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand-badge {
+    width: 34px; height: 34px; border-radius: 10px;
+    background: linear-gradient(135deg, var(--accent), #06b6d4);
+    display: grid; place-items: center; color: #fff; font-weight: 800; font-size: 14px;
+  }
+  .brand h1 { margin: 0; font-size: 16px; font-weight: 700; }
+  .brand small { display: block; color: var(--muted); font-size: 12px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px;
+    border-radius: 999px; font-size: 11px; font-weight: 600;
+    background: var(--surface-2); border: 1px solid var(--border); color: var(--muted);
+  }
+  .pill.ok { color: var(--ok); border-color: rgba(16,185,129,0.35); background: rgba(16,185,129,0.1); }
+  .pill.warn { color: var(--warn); border-color: rgba(245,158,11,0.35); background: rgba(245,158,11,0.1); }
+  .pill.accent { color: var(--accent); border-color: rgba(99,102,241,0.4); background: rgba(99,102,241,0.12); }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .btn {
+    border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+    padding: 7px 13px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600;
+    transition: transform .08s, background .15s, border-color .15s;
+  }
+  .btn:hover { border-color: var(--accent); }
+  .btn:active { transform: translateY(1px); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.primary:hover { background: var(--accent-hover); }
+  .btn.ok { background: var(--ok); border-color: var(--ok); color: #fff; }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .container { max-width: 1340px; width: 100%; margin: 0 auto; padding: 20px; flex: 1; }
+  .stats {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 12px; margin-bottom: 18px;
+  }
+  .stat-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px;
+  }
+  .stat-card .label { font-size: 12px; color: var(--muted); }
+  .stat-card .val { font-size: 24px; font-weight: 700; margin-top: 4px; }
+  .toolbar {
+    display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 18px; align-items: center;
+  }
+  .toolbar input, .toolbar select {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 12px; font-size: 13px;
+  }
+  .toolbar input[type="search"] { flex: 1; min-width: 220px; }
+  .contributors {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 18px;
+  }
+  .grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px;
+  }
+  .card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+    overflow: hidden; display: flex; flex-direction: column; transition: border-color .15s, transform .12s;
+  }
+  .card:hover { border-color: var(--accent); transform: translateY(-2px); box-shadow: var(--shadow); }
+  .thumb {
+    height: 156px; background: var(--surface-2); border-bottom: 1px solid var(--border);
+    display: grid; place-items: center; overflow: hidden; position: relative; cursor: pointer;
+  }
+  .thumb img { width: 100%; height: 100%; object-fit: cover; }
+  .thumb .ext-badge {
+    padding: 10px 18px; border-radius: 10px; border: 1px dashed var(--border);
+    font-family: var(--mono); font-size: 15px; font-weight: 700; color: var(--muted);
+  }
+  .thumb .ver-float {
+    position: absolute; top: 10px; right: 10px; background: rgba(11,16,32,0.82); color: #fff;
+    padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; font-family: var(--mono);
+  }
+  .card-body { padding: 14px; display: flex; flex-direction: column; gap: 8px; flex: 1; }
+  .card-title { font-weight: 700; font-size: 15px; cursor: pointer; word-break: break-word; }
+  .card-path { font-family: var(--mono); font-size: 11px; color: var(--muted); word-break: break-all; }
+  .card-note { font-size: 13px; color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .card-foot { margin-top: auto; padding-top: 8px; border-top: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .banner {
+    padding: 10px 14px; border-radius: 10px; margin-bottom: 16px; font-size: 13px;
+    border: 1px solid var(--border); background: var(--surface); display: none;
+  }
+  .banner.show { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .banner.ok { border-color: rgba(16,185,129,0.45); background: rgba(16,185,129,0.12); color: var(--ok); }
+  .banner.err { border-color: rgba(239,68,68,0.45); background: rgba(239,68,68,0.12); color: var(--err); }
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(5,8,18,0.72); z-index: 50;
+    display: none; align-items: center; justify-content: center; padding: 16px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+    max-width: 860px; width: 100%; max-height: 90vh; overflow-y: auto; box-shadow: var(--shadow);
+  }
+  .modal-head {
+    padding: 16px 20px; border-bottom: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: center; position: sticky; top: 0; background: var(--surface);
+  }
+  .modal-head h2 { margin: 0; font-size: 17px; }
+  .modal-body { padding: 20px; }
+  .kv-grid { display: grid; grid-template-columns: 170px 1fr; gap: 8px 12px; font-size: 13px; margin-bottom: 16px; }
+  .kv-grid .k { color: var(--muted); font-weight: 600; }
+  .kv-grid .v { font-family: var(--mono); word-break: break-all; }
+  .timeline { display: flex; flex-direction: column; gap: 12px; }
+  .ver-card {
+    border: 1px solid var(--border); background: var(--surface-2); border-radius: 12px; padding: 14px;
+  }
+  .ver-top { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+  .hash { font-family: var(--mono); font-size: 11px; color: var(--muted); word-break: break-all; }
+  .form-row { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+  .form-row label { font-size: 12px; font-weight: 600; color: var(--muted); }
+  .form-row input, .form-row textarea, .form-row select {
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 13px;
+  }
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  @media (max-width: 680px) { .two-col, .kv-grid { grid-template-columns: 1fr; } }
+  .audit-drawer {
+    position: sticky; bottom: 0; z-index: 25; background: var(--surface); border-top: 1px solid var(--border);
+  }
+  .audit-head {
+    padding: 8px 20px; display: flex; justify-content: space-between; align-items: center; cursor: pointer;
+    font-size: 12px; font-weight: 700; color: var(--muted);
+  }
+  .audit-list {
+    max-height: 220px; overflow-y: auto; padding: 0 20px 14px; display: none;
+    font-family: var(--mono); font-size: 12px;
+  }
+  .audit-drawer.open .audit-list { display: block; }
+  .audit-item {
+    border: 1px solid var(--border); background: var(--surface-2); border-radius: 8px; padding: 8px 10px; margin-top: 8px;
+  }
+  .audit-item pre { margin: 6px 0 0; white-space: pre-wrap; color: var(--muted); font-size: 11px; }
+  .empty {
+    text-align: center; padding: 48px 20px; border: 1px dashed var(--border); border-radius: 14px; color: var(--muted);
+  }
+</style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-badge">ALP</div>
+      <div>
+        <h1>ALP Studio <span class="pill accent">LOCAL</span></h1>
+        <small id="repoLabel">Loading workspace...</small>
+      </div>
+    </div>
+    <div class="actions">
+      <button id="btnSync" class="btn" onclick="runSync()">Sync Exports</button>
+      <button id="btnPush" class="btn primary" onclick="openPushModal()">+ Push Version</button>
+      <button class="btn" onclick="openSettingsModal()">Settings & Tokens</button>
+      <button class="btn" onclick="toggleTheme()" title="Toggle Dark/Light Mode" id="btnTheme">Light Mode</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="statusBanner" class="banner"><span id="statusText"></span><button class="btn" onclick="hideBanner()">Dismiss</button></div>
+
+    <section class="stats">
+      <div class="stat-card"><div class="label">Tracked Assets</div><div class="val" id="statAssets">0</div></div>
+      <div class="stat-card"><div class="label">Total Versions</div><div class="val" id="statVersions">0</div></div>
+      <div class="stat-card"><div class="label">Local Previews</div><div class="val" id="statPreviews">0</div></div>
+      <div class="stat-card"><div class="label">Contributors</div><div class="val" id="statContribs">0</div></div>
+    </section>
+
+    <section id="contribStrip" class="contributors"></section>
+
+    <section class="toolbar">
+      <input id="searchInput" type="search" placeholder="Search assets by name, path, author, or note..." oninput="renderGallery()" />
+      <select id="folderFilter" onchange="renderGallery()"><option value="">All Folders</option></select>
+      <select id="statusFilter" onchange="renderGallery()">
+        <option value="">All Statuses</option>
+        <option value="APPROVED">Approved</option>
+        <option value="PENDING">Pending Vault</option>
+      </select>
+    </section>
+
+    <section id="gallery" class="grid"></section>
+  </main>
+
+  <!-- Asset Inspector Modal -->
+  <div id="inspectorModal" class="modal-backdrop" onclick="if(event.target===this) closeModal('inspectorModal')">
+    <div class="modal">
+      <div class="modal-head">
+        <h2 id="inspTitle">Asset Inspector</h2>
+        <button class="btn" onclick="closeModal('inspectorModal')">Close</button>
+      </div>
+      <div class="modal-body" id="inspBody"></div>
+    </div>
+  </div>
+
+  <!-- Push Modal -->
+  <div id="pushModal" class="modal-backdrop" onclick="if(event.target===this) closeModal('pushModal')">
+    <div class="modal">
+      <div class="modal-head">
+        <h2>Push New Asset Version</h2>
+        <button class="btn" onclick="closeModal('pushModal')">Close</button>
+      </div>
+      <div class="modal-body">
+        <form onsubmit="submitPush(event)">
+          <div class="two-col">
+            <div class="form-row">
+              <label>Upload Raw File (.kra, .xcf, .blend)</label>
+              <input id="pushRawFile" type="file" />
+            </div>
+            <div class="form-row">
+              <label>OR Local Repo Raw Path</label>
+              <input id="pushRawPath" type="text" placeholder="characters/hero.kra" />
+            </div>
+          </div>
+          <div class="two-col">
+            <div class="form-row">
+              <label>Upload Export Preview (Optional .png)</label>
+              <input id="pushExportFile" type="file" />
+            </div>
+            <div class="form-row">
+              <label>OR Local Repo Export Path (Optional)</label>
+              <input id="pushExportPath" type="text" placeholder="assets/hero.png" />
+            </div>
+          </div>
+          <div class="two-col">
+            <div class="form-row">
+              <label>Target Raw Path in Ledger (Optional)</label>
+              <input id="pushRawTarget" type="text" placeholder="characters/hero.kra" />
+            </div>
+            <div class="form-row">
+              <label>Personal Remote / Override URL (Optional)</label>
+              <input id="pushRemote" type="text" placeholder="Leave blank to use ~/.alp/config" />
+            </div>
+          </div>
+          <div class="form-row">
+            <label>Changelog Note (NOTE)</label>
+            <textarea id="pushNote" rows="2" required placeholder="Describe what changed in this version..."></textarea>
+          </div>
+          <button id="btnPushSubmit" class="btn primary" type="submit">Compute SHA-256 & Push Version</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settingsModal" class="modal-backdrop" onclick="if(event.target===this) closeModal('settingsModal')">
+    <div class="modal">
+      <div class="modal-head">
+        <h2>Project Settings (.alpconfig) & Personal Credentials (~/.alp/config)</h2>
+        <button class="btn" onclick="closeModal('settingsModal')">Close</button>
+      </div>
+      <div class="modal-body">
+        <form onsubmit="submitSettings(event)">
+          <h3>Project Configuration (.alpconfig)</h3>
+          <div class="two-col">
+            <div class="form-row"><label>Design Log Directory</label><input id="cfgLogDir" type="text" /></div>
+            <div class="form-row"><label>Max Backups in tmp/</label><input id="cfgMaxBackups" type="number" min="0" /></div>
+            <div class="form-row"><label>Allowed Actors</label><input id="cfgActors" type="text" /></div>
+            <div class="form-row"><label>Central Raw Remote</label><input id="cfgRawRemote" type="text" /></div>
+            <div class="form-row"><label>Central Export Remote</label><input id="cfgExportRemote" type="text" /></div>
+            <div class="form-row"><label>Default Personal Remote Hint</label><input id="cfgDefPersonal" type="text" /></div>
+          </div>
+          <hr style="border-color:var(--border); margin:16px 0;">
+          <h3>Personal Credentials (~/.alp/config — Mode 0600, Outside Git)</h3>
+          <div class="two-col">
+            <div class="form-row">
+              <label>Personal Token <span id="tokHint" class="muted"></span></label>
+              <input id="usrToken" type="password" placeholder="Enter new token to update..." />
+            </div>
+            <div class="form-row"><label>Personal rclone Remote</label><input id="usrRemote" type="text" placeholder="my-dropbox:alp-staging" /></div>
+            <div class="form-row">
+              <label>Provider</label>
+              <select id="usrProvider"><option value="dropbox">dropbox</option><option value="s3">s3</option><option value="local">local</option></select>
+            </div>
+            <div class="form-row"><label>GitHub Username</label><input id="usrGh" type="text" placeholder="@sara-designer" /></div>
+          </div>
+          <button id="btnSaveSettings" class="btn primary" type="submit">Save Configuration</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Live Audit Drawer -->
+  <section id="auditDrawer" class="audit-drawer">
+    <div class="audit-head" onclick="document.getElementById('auditDrawer').classList.toggle('open')">
+      <span>LIVE AUDIT DRAWER (Under-the-hood CLI execution log)</span>
+      <span id="auditCount" class="pill">0 events</span>
+    </div>
+    <div id="auditList" class="audit-list"></div>
+  </section>
+
+<script>
+let STATE = { assets: [], contributors: [], audit: [], config: {} };
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function showBanner(msg, kind='ok') {
+  const b = document.getElementById('statusBanner');
+  b.className = 'banner show ' + kind;
+  document.getElementById('statusText').textContent = msg;
+}
+function hideBanner() { document.getElementById('statusBanner').className = 'banner'; }
+function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+function openModal(id) { document.getElementById(id).classList.add('open'); }
+
+function applyTheme(theme) {
+  document.documentElement.setAttribute('data-theme', theme);
+  localStorage.setItem('alp_theme', theme);
+  document.getElementById('btnTheme').textContent = theme === 'dark' ? 'Light Mode' : 'Dark Mode';
+}
+function toggleTheme() {
+  const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+  applyTheme(cur === 'dark' ? 'light' : 'dark');
+}
+applyTheme(localStorage.getItem('alp_theme') || 'dark');
+
+async function api(url, opts={}) {
+  const res = await fetch(url, opts);
+  const data = await res.json();
+  if (!res.ok || data.ok === false) {
+    throw new Error(data.error || ('Request failed: ' + res.status));
+  }
+  return data;
+}
+
+async function refreshState() {
+  try {
+    STATE = await api('/api/state');
+    document.getElementById('repoLabel').textContent = STATE.repo_label || '';
+
+    const assets = STATE.assets || [];
+    document.getElementById('statAssets').textContent = assets.length;
+    document.getElementById('statVersions').textContent = STATE.total_versions || 0;
+    document.getElementById('statPreviews').textContent = assets.filter(a => a.has_local_preview).length;
+    document.getElementById('statContribs').textContent = (STATE.contributors || []).length;
+
+    const contribStrip = document.getElementById('contribStrip');
+    contribStrip.innerHTML = (STATE.contributors || []).length
+      ? '<span class="pill">Proof of Work:</span>' + STATE.contributors.map(c =>
+          `<span class="pill accent">${esc(c.author)} · ${c.contributions}v</span>`).join('')
+      : '';
+
+    const folderSel = document.getElementById('folderFilter');
+    const prevFolder = folderSel.value;
+    const folders = [...new Set(assets.map(a => a.folder).filter(Boolean))].sort();
+    folderSel.innerHTML = '<option value="">All Folders</option>' +
+      folders.map(f => `<option value="${esc(f)}">${esc(f)}</option>`).join('');
+    folderSel.value = folders.includes(prevFolder) ? prevFolder : '';
+
+    renderGallery();
+    renderAudit(STATE.audit || []);
+  } catch (err) {
+    showBanner(err.message, 'err');
+  }
+}
+
+function renderGallery() {
+  const q = document.getElementById('searchInput').value.trim().toLowerCase();
+  const folder = document.getElementById('folderFilter').value;
+  const st = document.getElementById('statusFilter').value;
+  const filtered = (STATE.assets || []).filter(a => {
+    if (folder && a.folder !== folder) return false;
+    const isPending = a.last_approver === 'PENDING';
+    if (st === 'PENDING' && !isPending) return false;
+    if (st === 'APPROVED' && isPending) return false;
+    if (!q) return true;
+    const hay = [a.id, a.name, a.target_raw_path, a.target_export_path, a.last_approver,
+      a.latest?.author, a.latest?.note].join(' ').toLowerCase();
+    return hay.includes(q);
+  });
+
+  const el = document.getElementById('gallery');
+  if (!filtered.length) {
+    el.innerHTML = `<div class="empty" style="grid-column:1/-1;">No matching assets found in design-log/.</div>`;
+    return;
+  }
+
+  el.innerHTML = filtered.map(a => {
+    const v = a.latest;
+    const approverCls = a.last_approver === 'PENDING' ? 'warn' : 'ok';
+    const thumb = a.has_local_preview
+      ? `<img src="${esc(a.preview_url)}" alt="${esc(a.name)}" loading="lazy" />`
+      : `<div class="ext-badge">${esc((a.ext || '.asset').toUpperCase())}</div>`;
+    return `<article class="card">
+      <div class="thumb" onclick="inspectAsset('${esc(a.id)}')">
+        ${thumb}
+        <span class="ver-float">v${v ? v.version : 0}</span>
+      </div>
+      <div class="card-body">
+        <div class="card-title" onclick="inspectAsset('${esc(a.id)}')">${esc(a.name)}</div>
+        <div class="card-path">${esc(a.target_raw_path)}</div>
+        <div class="card-note">${esc(v ? v.note : 'No version note')}</div>
+        <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
+          <span class="pill ${approverCls}">${esc(a.last_approver)}</span>
+          ${v ? `<span class="pill">${esc(v.author)}</span>` : ''}
+        </div>
+        <div class="card-foot">
+          <button class="btn" onclick="inspectAsset('${esc(a.id)}')">X-Ray Inspect</button>
+          <button class="btn primary" onclick="fetchAsset('${esc(a.id)}')">Fetch Raw</button>
+        </div>
+      </div>
+    </article>`;
+  }).join('');
+}
+
+function renderAudit(items) {
+  document.getElementById('auditCount').textContent = `${items.length} event${items.length===1?'':'s'}`;
+  document.getElementById('auditList').innerHTML = items.map(it => `
+    <div class="audit-item">
+      <div style="display:flex; justify-content:space-between; gap:8px;">
+        <strong>$ ${esc(it.command)}</strong>
+        <span class="pill ${it.ok ? 'ok' : 'err'}">${it.ok ? 'OK' : 'ERROR'} · ${esc(it.timestamp)}</span>
+      </div>
+      <pre>${esc(it.output)}</pre>
+    </div>`).join('');
+}
+
+async function inspectAsset(id) {
+  try {
+    const data = await api('/api/asset?id=' + encodeURIComponent(id));
+    const a = data.asset;
+    document.getElementById('inspTitle').textContent = `Ledger X-Ray · ${a.id}`;
+    const previewHtml = a.has_local_preview
+      ? `<div style="margin-bottom:14px; text-align:center; background:var(--surface-2); border:1px solid var(--border); border-radius:10px; padding:10px;">
+           <img src="${esc(a.preview_url)}" style="max-height:240px; max-width:100%; border-radius:6px;" />
+         </div>` : '';
+    const updateBtn = `<button class="btn ok" onclick="runUpdate('${esc(a.id)}')">Run Update / Vault</button>`;
+    const versionsHtml = a.versions.map(v => `
+      <div class="ver-card">
+        <div class="ver-top">
+          <div><strong>[VERSION: ${v.version}]</strong> · <span class="pill accent">${esc(v.author)}</span></div>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <span class="pill">${esc(v.date)}</span>
+            <button class="btn" onclick="fetchAsset('${esc(a.id)}', ${v.version})">Fetch v${v.version}</button>
+          </div>
+        </div>
+        <div style="margin-bottom:8px;">${esc(v.note)}</div>
+        <div class="hash">RAW_SHA256:    ${esc(v.raw_sha256)}</div>
+        <div class="hash">EXPORT_SHA256: ${esc(v.export_sha256)}</div>
+        <div class="hash">RAW_URL:       ${esc(v.raw_url)}</div>
+        <div class="hash">EXPORT_URL:    ${esc(v.export_url)}</div>
+      </div>`).join('');
+
+    document.getElementById('inspBody').innerHTML = `
+      ${previewHtml}
+      <div class="kv-grid">
+        <div class="k">TARGET_RAW_PATH</div><div class="v">${esc(a.target_raw_path)}</div>
+        <div class="k">TARGET_EXPORT_PATH</div><div class="v">${esc(a.target_export_path)}</div>
+        <div class="k">LAST_APPROVER</div><div class="v">${esc(a.last_approver)}</div>
+        <div class="k">LEDGER FILE</div><div class="v">${esc(a.log_rel_path)}</div>
+      </div>
+      <div style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:16px;">
+        <button class="btn primary" onclick="fetchAsset('${esc(a.id)}')">Fetch Latest Raw (Verify SHA-256)</button>
+        ${updateBtn}
+        <button class="btn" onclick="document.getElementById('rawLogPre').style.display = document.getElementById('rawLogPre').style.display==='none'?'block':'none'">Toggle Raw .log</button>
+      </div>
+      <pre id="rawLogPre" style="display:none; background:var(--surface-2); border:1px solid var(--border); padding:12px; border-radius:10px; overflow:auto; font-family:var(--mono); font-size:12px;">${esc(a.raw_log_text)}</pre>
+      <h3>Version History</h3>
+      <div class="timeline">${versionsHtml}</div>`;
+    openModal('inspectorModal');
+  } catch (err) {
+    showBanner(err.message, 'err');
+  }
+}
+
+async function fetchAsset(id, version=null) {
+  try {
+    showBanner('Downloading and verifying SHA-256...', 'ok');
+    const payload = version ? { id, version } : { id };
+    const res = await api('/api/fetch', {
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload)
+    });
+    showBanner(`SHA-256 Verified (${res.verified_sha256.slice(0,16)}...) -> ${res.dest}`, 'ok');
+    await refreshState();
+  } catch (err) {
+    showBanner(err.message, 'err');
+    await refreshState();
+  }
+}
+
+async function runSync() {
+  try {
+    showBanner('Syncing lightweight exports...', 'ok');
+    const res = await api('/api/sync', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' });
+    showBanner(`Sync complete: ${res.synced} updated, ${res.skipped} skipped, ${res.failed} failed.`, res.failed ? 'err' : 'ok');
+    await refreshState();
+  } catch (err) {
+    showBanner(err.message, 'err');
+    await refreshState();
+  }
+}
+
+async function runUpdate(id) {
+  try {
+    showBanner('Verifying temporary links and vaulting to central storage...', 'ok');
+    const res = await api('/api/update', {
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ id })
+    });
+    showBanner(`Vaulted v${res.version} (LAST_APPROVER: ${res.last_approver})`, 'ok');
+    closeModal('inspectorModal');
+    await refreshState();
+  } catch (err) {
+    showBanner(err.message, 'err');
+    await refreshState();
+  }
+}
+
+function openPushModal() { openModal('pushModal'); }
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).split(',')[1] || '');
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(file);
+  });
+}
+
+async function submitPush(ev) {
+  ev.preventDefault();
+  const btn = document.getElementById('btnPushSubmit');
+  btn.disabled = true;
+  try {
+    const rawInput = document.getElementById('pushRawFile').files[0];
+    const expInput = document.getElementById('pushExportFile').files[0];
+    const payload = {
+      raw_path: document.getElementById('pushRawPath').value.trim(),
+      export_path: document.getElementById('pushExportPath').value.trim(),
+      raw_target: document.getElementById('pushRawTarget').value.trim(),
+      remote: document.getElementById('pushRemote').value.trim(),
+      note: document.getElementById('pushNote').value.trim(),
+    };
+    if (rawInput) {
+      payload.raw_filename = rawInput.name;
+      payload.raw_content_b64 = await fileToBase64(rawInput);
+    }
+    if (expInput) {
+      payload.export_filename = expInput.name;
+      payload.export_content_b64 = await fileToBase64(expInput);
+    }
+    const res = await api('/api/push', {
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload)
+    });
+    closeModal('pushModal');
+    showBanner(`Recorded [VERSION: ${res.version}] (SHA-256: ${res.raw_sha256.slice(0,16)}...)`, 'ok');
+    await refreshState();
+  } catch (err) {
+    showBanner(err.message, 'err');
+    await refreshState();
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function openSettingsModal() {
+  try {
+    const s = await api('/api/settings');
+    document.getElementById('cfgLogDir').value = s.project.DESIGN_LOG_DIR || 'design-log';
+    document.getElementById('cfgMaxBackups').value = s.project.MAX_BACKUPS || '3';
+    document.getElementById('cfgActors').value = s.project.ALLOWED_ACTORS || '';
+    document.getElementById('cfgRawRemote').value = s.project.RAW_REMOTE || '';
+    document.getElementById('cfgExportRemote').value = s.project.EXPORT_REMOTE || '';
+    document.getElementById('cfgDefPersonal').value = s.project.DEFAULT_PERSONAL_REMOTE || '';
+    document.getElementById('tokHint').textContent = s.user.has_token ? `(saved: ${s.user.masked_token})` : '(not set)';
+    document.getElementById('usrToken').value = '';
+    document.getElementById('usrRemote').value = s.user.PERSONAL_REMOTE || '';
+    document.getElementById('usrProvider').value = s.user.PERSONAL_PROVIDER || 'dropbox';
+    document.getElementById('usrGh').value = s.user.GITHUB_USERNAME || '';
+    openModal('settingsModal');
+  } catch (err) {
+    showBanner(err.message, 'err');
+  }
+}
+
+async function submitSettings(ev) {
+  ev.preventDefault();
+  try {
+    const payload = {
+      project: {
+        DESIGN_LOG_DIR: document.getElementById('cfgLogDir').value,
+        MAX_BACKUPS: Number(document.getElementById('cfgMaxBackups').value),
+        ALLOWED_ACTORS: document.getElementById('cfgActors').value,
+        RAW_REMOTE: document.getElementById('cfgRawRemote').value,
+        EXPORT_REMOTE: document.getElementById('cfgExportRemote').value,
+        DEFAULT_PERSONAL_REMOTE: document.getElementById('cfgDefPersonal').value,
+      },
+      user: {
+        PERSONAL_TOKEN: document.getElementById('usrToken').value,
+        PERSONAL_REMOTE: document.getElementById('usrRemote').value,
+        PERSONAL_PROVIDER: document.getElementById('usrProvider').value,
+        GITHUB_USERNAME: document.getElementById('usrGh').value,
+      }
+    };
+    await api('/api/settings', {
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload)
+    });
+    closeModal('settingsModal');
+    showBanner('Settings and personal credentials saved securely.', 'ok');
+    await refreshState();
+  } catch (err) {
+    showBanner(err.message, 'err');
+  }
+}
+
+refreshState();
+</script>
+</body>
+</html>
+"""
 
 
 # ---------------------------------------------------------------------------
@@ -1315,12 +2557,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_update.add_argument("--force", action="store_true", help="Bypass ALLOWED_ACTORS check")
     p_update.set_defaults(func=cmd_update)
 
+    p_gui = sub.add_parser("gui", help="Launch ALP Studio Web GUI (zero external dependencies).")
+    p_gui.add_argument("--port", type=int, default=8765, help="Port to bind HTTP server (default: 8765)")
+    p_gui.add_argument("--host", default="127.0.0.1", help="Host address to bind (default: 127.0.0.1)")
+    p_gui.add_argument("--no-browser", action="store_true", help="Do not automatically open web browser")
+    p_gui.set_defaults(func=cmd_gui)
+
     return parser
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    # Hidden convenience alias: `git alp --gui [flags]` -> `git alp gui [flags]`
+    if raw_argv and raw_argv[0] == "--gui":
+        raw_argv[0] = "gui"
+
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     try:
         return args.func(args)
     except ALPError as exc:

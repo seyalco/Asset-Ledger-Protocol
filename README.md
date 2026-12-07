@@ -112,6 +112,26 @@ git alp sync
 
 ---
 
+## ALP Studio Web GUI (`git alp gui`)
+
+Prefer a visual interface? Launch the zero-bloat, self-contained local web studio powered purely by Python 3's standard `http.server` (no Node.js, no external CDNs):
+
+```bash
+git alp gui
+# Custom port / headless mode:
+git alp gui --port 8765 --host 127.0.0.1 --no-browser
+```
+
+*(Convenience alias: `git alp --gui` routes directly to `git alp gui`.)*
+
+### Studio Features
+- **Asset Gallery & Explorer:** Browse `design-log/` cards with local export previews, version badges, author attribution, and instant search/folder/status filtering.
+- **Ledger & X-Ray Inspector:** Inspect `[VERSION: N]` timelines, `SHA-256` checksums, raw/export URLs, and raw `.log` contents.
+- **Live Audit Drawer:** See every underlying `git alp` command and real-time output executed under the hood.
+- **One-Click Operations:** Fetch raw assets (with green `SHA-256` verification feedback), push new versions via file upload or workspace path, sync all exports, run maintainer vault updates, and manage `.alpconfig` + `~/.alp/config` (`0600`) with Dark/Light mode support.
+
+---
+
 ## Command Reference
 
 | Command | Audience | Description |
@@ -125,6 +145,7 @@ git alp sync
 | `git alp fetch <asset-name>` | Designers | Download raw editable asset to `Downloaded_Assets/` with path & `SHA-256` checks. |
 | `git alp sync` | Developers | Recursively scan `design-log/` and bulk-download lightweight exports with `SHA-256` checks. |
 | `git alp update <log-file>` | Maintainers | Manually verify temp links, rotate `tmp/` backups, vault to central storage, and update `.log`. |
+| `git alp gui` | Everyone | Launch the local self-contained ALP Studio Web GUI (`--port`, `--host`, `--no-browser`). |
 
 ---
 

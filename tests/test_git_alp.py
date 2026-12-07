@@ -3,13 +3,21 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import importlib.machinery
+import importlib.util
+import json
 import os
 import stat
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 
@@ -282,6 +290,159 @@ class GitAlpTestSuite(unittest.TestCase):
         evil_sync = self.run_alp(["sync"])
         self.assertNotEqual(evil_sync.returncode, 0)
         self.assertFalse((self.proj.parent / "escaped.png").exists())
+
+    def test_gui_server_apis_and_security(self) -> None:
+        # 1. Verify hidden `--gui` convenience alias routes to `gui` subcommand
+        alias_help = self.run_alp(["--gui", "--help"])
+        self.assertEqual(alias_help.returncode, 0, alias_help.stderr)
+        self.assertIn("--no-browser", alias_help.stdout)
+        self.assertNotIn("--hub", alias_help.stdout)
+
+        # 2. Load git-alp module cleanly & start local Web GUI server on ephemeral port
+        loader = importlib.machinery.SourceFileLoader("git_alp_mod", str(GIT_ALP_BIN))
+        spec = importlib.util.spec_from_loader("git_alp_mod", loader)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["git_alp_mod"] = mod
+        spec.loader.exec_module(mod)
+
+        old_alp_home = os.environ.get("ALP_HOME")
+        os.environ["ALP_HOME"] = str(self.alp_home)
+        server, _state = mod.start_gui_server(self.proj, host="127.0.0.1", port=0)
+        port = server.server_address[1]
+        base_url = f"http://127.0.0.1:{port}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def http_json(path: str, method: str = "GET", payload: dict | None = None) -> tuple[int, dict]:
+            data = json.dumps(payload).encode("utf-8") if payload is not None else None
+            headers = {"Content-Type": "application/json"} if data is not None else {}
+            req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as err:
+                return err.code, json.loads(err.read().decode("utf-8"))
+
+        try:
+            # 3. GET / serves self-contained HTML with security headers
+            with urllib.request.urlopen(f"{base_url}/", timeout=10) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+                self.assertEqual(resp.headers.get("X-Frame-Options"), "SAMEORIGIN")
+                html = resp.read().decode("utf-8")
+                self.assertIn("ALP Studio", html)
+                self.assertIn("LIVE AUDIT DRAWER", html)
+
+            # 4. POST /api/settings saves .alpconfig & ~/.alp/config (0600); GET masks token
+            st_code, st_res = http_json(
+                "/api/settings",
+                method="POST",
+                payload={
+                    "project": {
+                        "DESIGN_LOG_DIR": "design-log",
+                        "MAX_BACKUPS": 3,
+                        "ALLOWED_ACTORS": "@art-director",
+                        "RAW_REMOTE": str(self.central_raw),
+                        "EXPORT_REMOTE": str(self.central_export),
+                        "DEFAULT_PERSONAL_REMOTE": str(self.personal_remote),
+                    },
+                    "user": {
+                        "PERSONAL_TOKEN": "gui_secret_token_9876",
+                        "PERSONAL_REMOTE": str(self.personal_remote),
+                        "PERSONAL_PROVIDER": "dropbox",
+                        "GITHUB_USERNAME": "sara-designer",
+                    },
+                },
+            )
+            self.assertEqual(st_code, 200, st_res)
+            self.assertEqual(stat.S_IMODE((self.alp_home / "config").stat().st_mode), 0o600)
+
+            get_st_code, get_st = http_json("/api/settings")
+            self.assertEqual(get_st_code, 200)
+            self.assertTrue(get_st["user"]["has_token"])
+            self.assertNotIn("gui_secret_token_9876", json.dumps(get_st))
+            self.assertIn("9876", get_st["user"]["masked_token"])
+
+            # 5. POST /api/push via browser upload (base64 raw + png export) & path traversal check
+            raw_bytes = b"GUI_RAW_KRA_BYTES"
+            png_bytes = b"\x89PNG\r\n\x1a\nFAKE_PNG_PREVIEW"
+            push_code, push_res = http_json(
+                "/api/push",
+                method="POST",
+                payload={
+                    "raw_filename": "hero.kra",
+                    "raw_content_b64": base64.b64encode(raw_bytes).decode("ascii"),
+                    "raw_target": "characters/hero.kra",
+                    "export_filename": "hero.png",
+                    "export_content_b64": base64.b64encode(png_bytes).decode("ascii"),
+                    "export_target": "assets/hero.png",
+                    "note": "Uploaded via ALP Studio Web GUI",
+                },
+            )
+            self.assertEqual(push_code, 200, push_res)
+            self.assertEqual(push_res["version"], 1)
+            self.assertEqual(push_res["raw_sha256"], sha256_bytes(raw_bytes))
+
+            bad_push_code, bad_push = http_json(
+                "/api/push",
+                method="POST",
+                payload={"raw_path": "../../etc/passwd", "note": "evil"},
+            )
+            self.assertEqual(bad_push_code, 400)
+            self.assertIn("security error", bad_push["error"].lower())
+
+            # 6. POST /api/update vaults version & POST /api/sync writes local preview
+            upd_code, upd_res = http_json(
+                "/api/update",
+                method="POST",
+                payload={"id": "characters/hero.kra", "actor": "@art-director"},
+            )
+            self.assertEqual(upd_code, 200, upd_res)
+            self.assertEqual(upd_res["last_approver"], "@art-director")
+
+            sync_code, sync_res = http_json("/api/sync", method="POST", payload={})
+            self.assertEqual(sync_code, 200, sync_res)
+            self.assertEqual(sync_res["synced"], 1)
+
+            # 7. GET /api/state, /api/asset, /api/preview
+            state_code, state_res = http_json("/api/state")
+            self.assertEqual(state_code, 200)
+            self.assertEqual(len(state_res["assets"]), 1)
+            self.assertTrue(state_res["assets"][0]["has_local_preview"])
+            self.assertGreaterEqual(len(state_res["audit"]), 4)
+
+            asset_code, asset_res = http_json("/api/asset?id=characters/hero.kra")
+            self.assertEqual(asset_code, 200)
+            self.assertIn("[VERSION: 1]", asset_res["asset"]["raw_log_text"])
+
+            with urllib.request.urlopen(f"{base_url}/api/preview?id=characters/hero.kra", timeout=10) as p_resp:
+                self.assertEqual(p_resp.status, 200)
+                self.assertEqual(p_resp.read(), png_bytes)
+
+            # 8. POST /api/fetch verifies SHA-256 and purges tampered download
+            fetch_code, fetch_res = http_json(
+                "/api/fetch", method="POST", payload={"id": "characters/hero.kra"}
+            )
+            self.assertEqual(fetch_code, 200, fetch_res)
+            self.assertEqual(fetch_res["verified_sha256"], sha256_bytes(raw_bytes))
+
+            central_raw_file = self.central_raw / "characters" / "hero.kra"
+            central_raw_file.write_bytes(b"TAMPERED_FROM_GUI_TEST")
+            (self.proj / "Downloaded_Assets" / "characters" / "hero.kra").unlink()
+            tamper_code, tamper_res = http_json(
+                "/api/fetch", method="POST", payload={"id": "characters/hero.kra"}
+            )
+            self.assertEqual(tamper_code, 400)
+            self.assertIn("SHA-256 mismatch", tamper_res["error"])
+            self.assertFalse((self.proj / "Downloaded_Assets" / "characters" / "hero.kra").exists())
+        finally:
+            server.shutdown()
+            server.server_close()
+            if old_alp_home is None:
+                os.environ.pop("ALP_HOME", None)
+            else:
+                os.environ["ALP_HOME"] = old_alp_home
 
 
 if __name__ == "__main__":

@@ -11,3 +11,4 @@ __pycache__/
 # OS / Editor
 .DS_Store
 Thumbs.db
+.projectile
