@@ -22,6 +22,14 @@ Installs `git-alp` to `/usr/local/bin` (or `~/.local/bin` if `/usr/local/bin` is
 
 ---
 
+### `git alp uninstall`
+Cleanly removes installed `git-alp` binaries, unsets the global `alias.alp` Git config, and deletes desktop shortcuts.
+
+- `--prefix <dir>`: Custom installation directory to remove from.
+- `--purge-config`: Also delete personal configuration directory (`~/.alp/`).
+
+---
+
 ### `git alp setup`
 Interactive wizard to create or update `.alpconfig` in the repository root.
 

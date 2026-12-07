@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 DEFAULT_LOG_DIR = "design-log"
 DEFAULT_MAX_BACKUPS = 3
 DEFAULT_ALLOWED_ACTORS = "github-actions[bot]"
@@ -1661,6 +1661,90 @@ def cmd_install(args: argparse.Namespace) -> int:
     if not args.alias_only and str(install_dir) not in path_entries:
         print(f"[ALP] Note: {install_dir} is not in your PATH, but `git alp` works via Git alias.")
     print("[ALP] Installation complete. Try running: git alp --help")
+    return 0
+
+
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    """Cleanly remove installed git-alp binary, global Git alias, desktop shortcuts, and optional ~/.alp/."""
+    removed_bins: List[Path] = []
+    candidate_dirs: List[Path] = []
+
+    if args.prefix:
+        candidate_dirs.append(Path(args.prefix).expanduser().resolve())
+    else:
+        candidate_dirs.extend([
+            Path.home() / ".local" / "bin",
+            Path("/usr/local/bin"),
+            Path.home() / ".alp" / "bin",
+        ])
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            candidate_dirs.append(Path(local_app_data) / "ALP")
+        else:
+            candidate_dirs.append(Path.home() / "AppData" / "Local" / "ALP")
+
+    bin_names = ("git-alp", "git-alp.py", "git-alp.bat", "git-alp.cmd")
+    seen_paths: set[Path] = set()
+    for d in candidate_dirs:
+        for name in bin_names:
+            p = d / name
+            if p in seen_paths:
+                continue
+            seen_paths.add(p)
+            if p.is_file() or p.is_symlink():
+                try:
+                    p.unlink()
+                    removed_bins.append(p)
+                    print(f"[ALP] Removed binary: {p}")
+                except OSError as exc:
+                    print(f"[ALP] Warning: could not remove {p}: {exc}", file=sys.stderr)
+
+    # Unset global git alias
+    alias_check = run_git(["config", "--global", "--get-all", "alias.alp"])
+    if alias_check.returncode == 0 and alias_check.stdout.strip():
+        unset_res = run_git(["config", "--global", "--unset-all", "alias.alp"])
+        if unset_res.returncode == 0:
+            print("[ALP] Removed global Git alias `alias.alp`.")
+        else:
+            print(f"[ALP] Warning: could not unset alias.alp: {unset_res.stderr.strip()}", file=sys.stderr)
+    else:
+        print("[ALP] Global Git alias `alias.alp` was not set.")
+
+    # Remove desktop shortcuts if present
+    desktop_dir = Path.home() / "Desktop"
+    shortcut_candidates = [
+        Path.home() / ".local" / "share" / "applications" / "alp-studio.desktop",
+        desktop_dir / "ALP Studio.desktop",
+        desktop_dir / "ALP-Studio.desktop",
+        desktop_dir / "ALP Studio.command",
+        desktop_dir / "ALP Studio.lnk",
+    ]
+    user_profile = os.environ.get("USERPROFILE")
+    if user_profile:
+        shortcut_candidates.append(Path(user_profile) / "Desktop" / "ALP Studio.lnk")
+
+    removed_shortcuts: List[Path] = []
+    for sc in shortcut_candidates:
+        if sc.is_file() or sc.is_symlink():
+            try:
+                sc.unlink()
+                removed_shortcuts.append(sc)
+                print(f"[ALP] Removed shortcut: {sc}")
+            except OSError as exc:
+                print(f"[ALP] Warning: could not remove shortcut {sc}: {exc}", file=sys.stderr)
+
+    # Optional config purge
+    if args.purge_config:
+        cfg_dir = get_user_config_path().parent
+        if cfg_dir.exists():
+            shutil.rmtree(cfg_dir)
+            print(f"[ALP] Purged configuration directory: {cfg_dir}")
+        else:
+            print(f"[ALP] Config directory not present: {cfg_dir}")
+
+    if not removed_bins:
+        print("[ALP] No installed binary found in standard locations (or already removed).")
+    print("[ALP] Uninstall complete. Thank you for using Asset Ledger Protocol!")
     return 0
 
 
@@ -3494,6 +3578,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_install.add_argument("--prefix", help="Target directory for executable (default: /usr/local/bin or ~/.local/bin)")
     p_install.add_argument("--alias-only", action="store_true", help="Only register global git alias without copying")
     p_install.set_defaults(func=cmd_install)
+
+    p_uninstall = sub.add_parser("uninstall", help="Remove installed git-alp binary, git alias, and desktop shortcuts.")
+    p_uninstall.add_argument("--prefix", help="Custom bin directory where git-alp was installed")
+    p_uninstall.add_argument("--purge-config", action="store_true", help="Also remove personal config directory (~/.alp/)")
+    p_uninstall.set_defaults(func=cmd_uninstall)
 
     p_setup = sub.add_parser("setup", help="Interactive wizard to create .alpconfig.")
     p_setup.add_argument("--non-interactive", action="store_true", help="Run without interactive prompts")

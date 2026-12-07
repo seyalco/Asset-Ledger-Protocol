@@ -1,0 +1,93 @@
+name: Release Asset Ledger Protocol (git-alp)
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  test-and-release:
+    name: Test, Package & Publish GitHub Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install rclone and packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rclone zip
+
+      - name: Run full test suite
+        run: python3 -m unittest tests/test_git_alp.py -v
+
+      - name: Build release artifacts in dist-release/
+        run: |
+          rm -rf dist-release
+          mkdir -p dist-release
+
+          # Standalone executable and one-line installers
+          cp bin/git-alp dist-release/git-alp
+          chmod 755 dist-release/git-alp
+          cp installers/install.sh dist-release/install.sh
+          cp installers/uninstall.sh dist-release/uninstall.sh
+          cp installers/install.ps1 dist-release/install.ps1
+
+          # Windows Desktop bundle
+          mkdir -p /tmp/alp-win-pkg
+          cp bin/git-alp /tmp/alp-win-pkg/git-alp
+          cp installers/install.ps1 /tmp/alp-win-pkg/install.ps1
+          cp installers/Install-ALP.bat /tmp/alp-win-pkg/Install-ALP.bat
+          cp installers/Uninstall-ALP.bat /tmp/alp-win-pkg/Uninstall-ALP.bat
+          cat << 'EOF' > /tmp/alp-win-pkg/README-WINDOWS.txt
+          Asset Ledger Protocol (git-alp) - Windows Quick Start
+          ======================================================
+          1. Ensure Python 3.8+ and Git are installed.
+          2. Double-click Install-ALP.bat to install `git alp` and create the
+             "ALP Studio" shortcut on your Desktop.
+          3. Double-click "ALP Studio" on your Desktop (or run `git alp gui`)
+             to open the visual Asset Studio.
+          4. To uninstall completely, double-click Uninstall-ALP.bat (or run `git alp uninstall`).
+          EOF
+          (cd /tmp/alp-win-pkg && zip -r "$GITHUB_WORKSPACE/dist-release/ALP-Desktop-Windows.zip" .)
+          rm -rf /tmp/alp-win-pkg
+
+          # Unix (macOS / Linux) Desktop bundle
+          mkdir -p /tmp/alp-unix-pkg
+          cp bin/git-alp /tmp/alp-unix-pkg/git-alp
+          chmod 755 /tmp/alp-unix-pkg/git-alp
+          cp installers/install.sh /tmp/alp-unix-pkg/install.sh
+          cp installers/uninstall.sh /tmp/alp-unix-pkg/uninstall.sh
+          cp installers/Install-ALP.command /tmp/alp-unix-pkg/Install-ALP.command
+          cp installers/Uninstall-ALP.command /tmp/alp-unix-pkg/Uninstall-ALP.command
+          chmod 755 /tmp/alp-unix-pkg/*.sh /tmp/alp-unix-pkg/*.command
+          tar -czf dist-release/ALP-Desktop-Unix.tar.gz -C /tmp/alp-unix-pkg .
+          rm -rf /tmp/alp-unix-pkg
+
+          # Generate SHA256SUMS.txt for all release files
+          (cd dist-release && sha256sum git-alp install.sh uninstall.sh install.ps1 ALP-Desktop-Windows.zip ALP-Desktop-Unix.tar.gz > SHA256SUMS.txt)
+          ls -lh dist-release/
+          cat dist-release/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "${{ github.ref_name }}"
+          generate_release_notes: true
+          files: |
+            dist-release/git-alp
+            dist-release/install.sh
+            dist-release/uninstall.sh
+            dist-release/install.ps1
+            dist-release/ALP-Desktop-Windows.zip
+            dist-release/ALP-Desktop-Unix.tar.gz
+            dist-release/SHA256SUMS.txt

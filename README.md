@@ -54,15 +54,44 @@ ALP separates **Asset Ledgers** (in Git) from **Binary Storage** (via `rclone`):
 - **Git**
 - **[rclone](https://rclone.org/)** (configured for your cloud remotes)
 
-### 1. Install `git-alp`
+### 1. Installation & Uninstallation
 
+#### One-Line Terminal Install (Recommended)
+
+**Linux & macOS (downloads from GitHub Releases and verifies `SHA-256`):**
+```bash
+curl -fsSL https://github.com/seyalco/Asset-Ledger-Protocol/releases/latest/download/install.sh | bash
+```
+
+**Windows (PowerShell):**
+```powershell
+irm https://github.com/seyalco/Asset-Ledger-Protocol/releases/latest/download/install.ps1 | iex
+```
+
+#### Double-Click Desktop Install (Non-Technical Designers)
+Download the bundle for your OS from [GitHub Releases](https://github.com/seyalco/Asset-Ledger-Protocol/releases/latest):
+- **Windows:** Extract `ALP-Desktop-Windows.zip` and double-click **`Install-ALP.bat`** — creates an **ALP Studio** shortcut on your Desktop that launches `git alp gui` directly.
+- **macOS / Linux:** Extract `ALP-Desktop-Unix.tar.gz` and double-click **`Install-ALP.command`**.
+
+#### From Source
 ```bash
 git clone https://github.com/seyalco/Asset-Ledger-Protocol.git
 cd Asset-Ledger-Protocol
 ./bin/git-alp install
 ```
 
-This installs `git-alp` into `/usr/local/bin` (or `~/.local/bin` if not writable) and registers a global Git alias so `git alp <command>` works from any repository.
+#### Uninstallation
+Remove `git-alp`, the global `git alp` alias, and Desktop shortcuts anytime (pass `--purge-config` / `-PurgeConfig` to also remove `~/.alp/`):
+```bash
+# Via built-in CLI:
+git alp uninstall
+
+# One-line Linux / macOS:
+curl -fsSL https://github.com/seyalco/Asset-Ledger-Protocol/releases/latest/download/uninstall.sh | bash
+
+# Windows PowerShell (or double-click Uninstall-ALP.bat / Uninstall-ALP.command):
+irm https://github.com/seyalco/Asset-Ledger-Protocol/releases/latest/download/install.ps1 -OutFile install.ps1; .\install.ps1 -Uninstall
+```
 
 ### 2. Connect Cloud Storage in Seconds (`git alp auth`)
 
@@ -148,6 +177,7 @@ git alp gui --port 8765 --host 127.0.0.1 --no-browser
 | Command | Audience | Description |
 | :--- | :--- | :--- |
 | `git alp install` | Everyone | Install `git-alp` to system PATH and register global `git alp` alias. |
+| `git alp uninstall` | Everyone | Remove installed `git-alp` binary, global `alias.alp`, desktop shortcuts (optional `--purge-config`). |
 | `git alp auth [status\|logout]` | Everyone | Zero-friction storage onboarding wizard (Dropbox OAuth, S3/R2/MinIO, existing `rclone`) + smoke test. |
 | `git alp setup` | Maintainers | Interactive wizard to create `.alpconfig` (`MAX_BACKUPS`, `ALLOWED_ACTORS`, remotes). |
 | `git alp config --token` | Designers | Store personal upload credentials securely outside Git in `~/.alp/config` (`0600`). |

@@ -103,6 +103,70 @@ class GitAlpTestSuite(unittest.TestCase):
         self.assertEqual(git_res.returncode, 0, git_res.stderr)
         self.assertIn("git-alp", git_res.stdout)
 
+        # Create dummy config and verify `git alp uninstall --prefix ... --purge-config`
+        self.run_alp(["config", "--github-user", "@sara"])
+        self.assertTrue((self.alp_home / "config").is_file())
+        un_res = self.run_alp(["uninstall", "--prefix", str(prefix), "--purge-config"])
+        self.assertEqual(un_res.returncode, 0, un_res.stderr)
+        self.assertFalse(installed.exists())
+        self.assertFalse(self.alp_home.exists())
+
+        alias_after = subprocess.run(
+            ["git", "config", "--global", "--get-all", "alias.alp"],
+            env=self.env, capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(alias_after.returncode, 0)
+
+    def test_unix_installer_and_uninstaller_scripts(self) -> None:
+        fake_home = self.root / "fake_home"
+        (fake_home / "Desktop").mkdir(parents=True)
+        bundle = self.root / "bundle"
+        bundle.mkdir()
+        shutil_src = GIT_ALP_BIN.read_bytes()
+        (bundle / "git-alp").write_bytes(shutil_src)
+        (bundle / "install.sh").write_text(
+            (REPO_ROOT / "installers" / "install.sh").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        (bundle / "uninstall.sh").write_text(
+            (REPO_ROOT / "installers" / "uninstall.sh").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        # First test tampered SHA256SUMS.txt rejection
+        (bundle / "SHA256SUMS.txt").write_text(("0" * 64) + "  git-alp\n", encoding="utf-8")
+        env = self.env.copy()
+        env["HOME"] = str(fake_home)
+        env["ALP_HOME"] = str(fake_home / ".alp")
+        env["ALP_INSTALL_DIR"] = str(fake_home / ".local" / "bin")
+        bad_inst = subprocess.run(
+            ["bash", str(bundle / "install.sh"), "--desktop"],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(bad_inst.returncode, 0)
+        self.assertIn("SHA-256 mismatch", bad_inst.stderr)
+        self.assertFalse((fake_home / ".local" / "bin" / "git-alp").exists())
+
+        # Now test valid SHA256SUMS.txt install + desktop shortcut + uninstall.sh
+        (bundle / "SHA256SUMS.txt").write_text(f"{sha256_bytes(shutil_src)}  git-alp\n", encoding="utf-8")
+        ok_inst = subprocess.run(
+            ["bash", str(bundle / "install.sh"), "--desktop"],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(ok_inst.returncode, 0, ok_inst.stderr)
+        self.assertTrue((fake_home / ".local" / "bin" / "git-alp").is_file())
+        self.assertTrue((fake_home / ".bashrc").is_file())
+        self.assertIn(".local/bin", (fake_home / ".bashrc").read_text(encoding="utf-8"))
+        self.assertTrue((fake_home / ".local" / "share" / "applications" / "alp-studio.desktop").is_file())
+
+        ok_un = subprocess.run(
+            ["bash", str(bundle / "uninstall.sh"), "--purge-config"],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(ok_un.returncode, 0, ok_un.stderr)
+        self.assertFalse((fake_home / ".local" / "bin" / "git-alp").exists())
+        self.assertFalse((fake_home / ".local" / "share" / "applications" / "alp-studio.desktop").exists())
+        self.assertFalse((fake_home / "Desktop" / "ALP Studio.desktop").exists())
+
     def test_setup_interactive_and_config_token(self) -> None:
         # Interactive setup wizard
         wizard_input = "\n".join([

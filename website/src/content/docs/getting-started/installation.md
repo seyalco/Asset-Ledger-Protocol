@@ -15,7 +15,24 @@ description: Install git-alp, initialize .alpconfig, and securely configure pers
 
 ## 1. Install `git-alp`
 
-Clone the repository (or download `bin/git-alp` from the [GitHub Releases](https://github.com/seyalco/Asset-Ledger-Protocol/releases) page) and run the built-in installer:
+### One-Line Terminal Install (Recommended)
+
+- **Linux & macOS** (verifies `SHA-256` from GitHub Releases automatically):
+  ```bash
+  curl -fsSL https://github.com/seyalco/Asset-Ledger-Protocol/releases/latest/download/install.sh | bash
+  ```
+- **Windows (PowerShell):**
+  ```powershell
+  irm https://github.com/seyalco/Asset-Ledger-Protocol/releases/latest/download/install.ps1 | iex
+  ```
+
+### Double-Click Desktop Install (Non-Technical Users)
+
+Download the prepackaged bundle for your OS from [GitHub Releases](https://github.com/seyalco/Asset-Ledger-Protocol/releases/latest):
+- **Windows:** Unzip `ALP-Desktop-Windows.zip` and double-click **`Install-ALP.bat`** to install `git-alp` and place an **ALP Studio** shortcut on your Desktop.
+- **macOS / Linux:** Extract `ALP-Desktop-Unix.tar.gz` and double-click **`Install-ALP.command`**.
+
+### From Source
 
 ```bash
 git clone https://github.com/seyalco/Asset-Ledger-Protocol.git
@@ -23,16 +40,24 @@ cd Asset-Ledger-Protocol
 ./bin/git-alp install
 ```
 
-What `git alp install` does:
-1. Copies `git-alp` into `/usr/local/bin` (or `~/.local/bin` if `/usr/local/bin` is not writable) with executable permissions (`0755`).
-2. Registers a global Git alias (`git config --global alias.alp`) so `git alp <command>` works in any repository on your system.
-
 Verify the installation:
 
 ```bash
 git alp --version
 git alp --help
 ```
+
+### Uninstalling `git-alp`
+
+```bash
+# Built-in CLI (add --purge-config to also delete ~/.alp/)
+git alp uninstall
+
+# One-line Linux / macOS
+curl -fsSL https://github.com/seyalco/Asset-Ledger-Protocol/releases/latest/download/uninstall.sh | bash
+```
+
+On Windows, double-click **`Uninstall-ALP.bat`** (or run `.\install.ps1 -Uninstall` in PowerShell). On macOS/Linux Desktop, double-click **`Uninstall-ALP.command`**.
 
 ---
 

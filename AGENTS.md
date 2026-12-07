@@ -31,3 +31,7 @@
      python3 -m unittest tests/test_git_alp.py -v
      ```
    - Clean up temporary `__pycache__/` directories before committing.
+
+5. **Automated Releases (`v*` Tags):**
+   - `.github/workflows/release.yml` automatically runs the full test suite, builds `dist-release/` packages (`git-alp`, `install.sh`, `uninstall.sh`, `install.ps1`, `ALP-Desktop-Windows.zip`, `ALP-Desktop-Unix.tar.gz`, `SHA256SUMS.txt`), and publishes the GitHub Release whenever a `v*` tag is pushed.
+   - To ship a new release: update `VERSION` in `bin/git-alp`, verify all tests pass, commit/push to `main`, and push a new annotated `v*` tag (`git tag -a vX.Y.Z -m "..." && git push origin vX.Y.Z`).
