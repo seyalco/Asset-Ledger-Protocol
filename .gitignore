@@ -12,3 +12,8 @@ __pycache__/
 .DS_Store
 Thumbs.db
 .projectile
+
+# Astro Starlight documentation website
+website/node_modules/
+website/dist/
+website/.astro/

@@ -1,0 +1,51 @@
+---
+import Default from '@astrojs/starlight/components/Head.astro';
+---
+<Default />
+<script>
+  import mermaid from 'mermaid';
+
+  function upgradeMermaidCodeBlocks() {
+    for (const pre of document.querySelectorAll('pre[data-language="mermaid"]')) {
+      const lines = [...pre.querySelectorAll('.ec-line .code')].map((el) => el.textContent || '');
+      const src = lines.length ? lines.join('\n') : (pre.textContent || '');
+      const wrapper = pre.closest('.expressive-code') || pre;
+      const out = document.createElement('pre');
+      out.className = 'mermaid';
+      out.textContent = src;
+      wrapper.replaceWith(out);
+    }
+  }
+
+  async function renderMermaidDiagrams() {
+    upgradeMermaidCodeBlocks();
+    const blocks = document.querySelectorAll('pre.mermaid');
+    if (!blocks.length) return;
+    const isDark = document.documentElement.dataset.theme === 'dark';
+    mermaid.initialize({
+      startOnLoad: false,
+      theme: isDark ? 'dark' : 'default',
+      securityLevel: 'strict',
+    });
+    for (const el of blocks) {
+      if (!el.dataset.mermaidSrc) {
+        el.dataset.mermaidSrc = el.textContent || '';
+      } else {
+        el.removeAttribute('data-processed');
+        el.textContent = el.dataset.mermaidSrc;
+      }
+    }
+    await mermaid.run({ nodes: blocks });
+  }
+
+  document.addEventListener('DOMContentLoaded', renderMermaidDiagrams);
+  document.addEventListener('astro:after-swap', renderMermaidDiagrams);
+  const observer = new MutationObserver((mutations) => {
+    for (const m of mutations) {
+      if (m.attributeName === 'data-theme') {
+        renderMermaidDiagrams();
+      }
+    }
+  });
+  observer.observe(document.documentElement, { attributes: true });
+</script>

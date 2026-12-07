@@ -2,6 +2,8 @@
 
 > **Versioned binary assets, provable designer ownership. Zero Git LFS bloat.**
 
+**Official Documentation:** [https://seyalco.github.io/Asset-Ledger-Protocol/](https://seyalco.github.io/Asset-Ledger-Protocol/)
+
 **Asset Ledger Protocol (ALP)** is a lightweight, open-source, storage-agnostic Git extension (`git alp`) and CI/CD ledger specification for collaborating on heavy binary design files (`.xcf`, `.kra`, `.psd`, `.blend`, `.wav`, etc.) alongside source code—without inflating your Git repository, paying for Git LFS bandwidth, or obscuring designer contributions.
 
 ---

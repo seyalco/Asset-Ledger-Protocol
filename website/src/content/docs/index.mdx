@@ -1,0 +1,47 @@
+---
+title: Asset Ledger Protocol (git-alp)
+description: Versioned binary assets, provable designer ownership. Zero Git LFS bloat.
+template: splash
+hero:
+  tagline: Versioned binary assets, provable designer ownership. Zero Git LFS bloat — plain-text Git ledgers paired with rclone cloud storage and a local ALP Studio Web GUI.
+  actions:
+    - text: Get Started
+      link: /Asset-Ledger-Protocol/getting-started/installation/
+      icon: right-arrow
+    - text: Why ALP?
+      link: /Asset-Ledger-Protocol/getting-started/why-alp/
+      icon: open-book
+      variant: secondary
+    - text: View on GitHub
+      link: https://github.com/seyalco/Asset-Ledger-Protocol
+      icon: external
+      variant: minimal
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+## Why Teams Switch from Git LFS to ALP
+
+| Capability | Git LFS | Asset Ledger Protocol (`git-alp`) |
+| :--- | :--- | :--- |
+| **Repository Size** | Pointer files + local LFS object cache bloat | Tiny plain-text `.log` files in `design-log/` |
+| **Storage Cost** | Tied to Git host storage & egress quotas | **Free/low egress** via Dropbox (raw) + S3 (exports) |
+| **Host Independence** | Migrating LFS objects is painful | 100% portable—standard `git push` migrates all ledgers |
+| **Deleting Old Versions** | Can break historical checkouts | Safe pruning; old cloud versions never break Git |
+| **Supply-Chain Security** | Content-addressed pointers | **Mandatory `SHA-256` verification** + path traversal protection |
+| **Designer Portfolio** | Binary blob commits | Structured `[VERSION: N]` history & Proof of Work in Git |
+
+<CardGrid stagger>
+  <Card title="Zero External Dependencies" icon="rocket">
+    `bin/git-alp` runs on pure Python 3 standard library—no pip packages, no Node.js, and no Docker required for end users.
+  </Card>
+  <Card title="ALP Studio Web GUI" icon="laptop">
+    Run `git alp gui` for a self-contained visual explorer with asset cards, X-Ray version timelines, Dark/Light mode, and a Live Audit Drawer.
+  </Card>
+  <Card title="Cryptographic Supply-Chain Safety" icon="approve-check-circle">
+    Every `fetch`, `sync`, `update`, and CI job verifies `SHA-256` digests and immediately deletes mismatched downloads.
+  </Card>
+  <Card title="Provable Designer Ownership" icon="github">
+    Every Pull Request permanently records the designer's `@handle`, timestamp, changelog note, and `SHA-256` in Git history.
+  </Card>
+</CardGrid>
