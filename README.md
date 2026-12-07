@@ -64,7 +64,22 @@ cd Asset-Ledger-Protocol
 
 This installs `git-alp` into `/usr/local/bin` (or `~/.local/bin` if not writable) and registers a global Git alias so `git alp <command>` works from any repository.
 
-### 2. Initialize Your Project (Maintainers)
+### 2. Connect Cloud Storage in Seconds (`git alp auth`)
+
+No manual `rclone` setup required—run the interactive onboarding wizard (similar to `gh auth login`):
+
+```bash
+git alp auth
+```
+
+Choose **Dropbox** (browser OAuth via `rclone authorize`), **S3-Compatible** (Cloudflare R2, AWS S3, MinIO), or an **existing `rclone` remote**. ALP automatically creates the remote, saves credentials outside Git (`~/.alp/config`, mode `0600`), and runs a **connection smoke test** to confirm upload/read/delete works.
+
+```bash
+git alp auth status
+git alp auth logout
+```
+
+### 3. Initialize Your Project (Maintainers)
 
 Inside your project repository root, run the interactive setup wizard:
 
@@ -74,16 +89,7 @@ git alp setup
 
 This creates `.alpconfig` (commit this file to share `MAX_BACKUPS`, `ALLOWED_ACTORS`, and central `rclone` remotes with your team). To enable automated CI vaulting, copy [.github/workflows/alp-pipeline.yml](.github/workflows/alp-pipeline.yml) into your repository and configure your repository Secrets (`DROPBOX_TOKEN`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_ENDPOINT`).
 
-### 3. Daily Workflow for Designers
-
-Store your personal upload token/remote **outside Git** in `~/.alp/config` (`0600` permissions) once:
-
-```bash
-git alp config --token
-git alp config --remote my-dropbox:alp-staging --github-user @your-handle
-```
-
-Then fetch, edit, and push:
+### 4. Daily Workflow for Designers & Docs Authors
 
 ```bash
 # Discover available assets (pipeable to grep)
@@ -94,6 +100,9 @@ git alp fetch hero
 
 # After editing & exporting, hash + upload + append a new [VERSION: N] block
 git alp push characters/hero.kra assets/textures/characters/hero.png
+
+# Or quickly upload an image/media file and get a ready-to-paste Markdown tag:
+git alp publish docs/diagram.png --name arch-diagram
 
 # Commit the tiny .log file and open a Pull Request
 git add design-log/characters/hero.kra.log
@@ -130,7 +139,7 @@ git alp gui --port 8765 --host 127.0.0.1 --no-browser
 - **Asset Gallery & Explorer:** Browse `design-log/` cards with local export previews, version badges, author attribution, and instant search/folder/status filtering.
 - **Ledger & X-Ray Inspector:** Inspect `[VERSION: N]` timelines, `SHA-256` checksums, raw/export URLs, and raw `.log` contents.
 - **Live Audit Drawer:** See every underlying `git alp` command and real-time output executed under the hood.
-- **One-Click Operations:** Fetch raw assets (with green `SHA-256` verification feedback), push new versions via file upload or workspace path, sync all exports, run maintainer vault updates, and manage `.alpconfig` + `~/.alp/config` (`0600`) with Dark/Light mode support.
+- **One-Click Operations:** Fetch raw assets (with green `SHA-256` verification feedback), push new versions via file upload or workspace path, **Quick Publish Media** (drag-and-drop image upload returning a copyable `![name](url)` Markdown tag), sync all exports, run maintainer vault updates, and connect Dropbox/S3 storage via **Quick Storage Connect** in Dark/Light mode.
 
 ---
 
@@ -139,9 +148,11 @@ git alp gui --port 8765 --host 127.0.0.1 --no-browser
 | Command | Audience | Description |
 | :--- | :--- | :--- |
 | `git alp install` | Everyone | Install `git-alp` to system PATH and register global `git alp` alias. |
+| `git alp auth [status\|logout]` | Everyone | Zero-friction storage onboarding wizard (Dropbox OAuth, S3/R2/MinIO, existing `rclone`) + smoke test. |
 | `git alp setup` | Maintainers | Interactive wizard to create `.alpconfig` (`MAX_BACKUPS`, `ALLOWED_ACTORS`, remotes). |
 | `git alp config --token` | Designers | Store personal upload credentials securely outside Git in `~/.alp/config` (`0600`). |
 | `git alp push <raw> [export]` | Designers | Compute `SHA-256`, upload via `rclone`, prompt for `NOTE`, and record `[VERSION: N]`. |
+| `git alp publish <file>` | Designers / Docs | Upload media/image to cloud/S3, log `SHA-256` in `design-log/`, and output `![name](url)` Markdown. |
 | `git alp list` | Everyone | Display a `grep`-friendly table of all assets in `design-log/`. |
 | `git alp status` | Everyone | Summarize latest versions, authors, approvers, checksums, and notes. |
 | `git alp fetch <asset-name>` | Designers | Download raw editable asset to `Downloaded_Assets/` with path & `SHA-256` checks. |

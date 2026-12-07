@@ -151,6 +151,10 @@ ALP uses a **two-stage link lifecycle** combined with **hybrid cloud storage** t
 - **Designers (`git alp fetch <asset-name>`):** Downloads the raw source file into `Downloaded_Assets/<TARGET_RAW_PATH>`, validates path safety, and verifies `RAW_SHA256`. On mismatch, the file is deleted immediately.
 - **Developers (`git alp sync`):** Recursively scans `design-log/`, skips up-to-date exports whose local SHA-256 already matches `EXPORT_SHA256`, bulk-fetches missing/changed exports to `TARGET_EXPORT_PATH` via `rclone` (or HTTP), and verifies `EXPORT_SHA256`.
 
+### Stage 4: Zero-Friction Onboarding & Media Publishing (`git alp auth` & `git alp publish`)
+- **Interactive Onboarding (`git alp auth`):** Guides users through Dropbox browser OAuth (`rclone authorize dropbox`), S3-compatible remote creation (`rclone config create`), or selecting an existing `rclone` remote, stores personal state in `~/.alp/config` (`0600`), and executes a live round-trip **connection smoke test** (upload, readback verify, delete). Supports `status` and `logout`.
+- **Direct Media Publishing (`git alp publish <file>`):** Uploads an image or media file to connected cloud/S3 storage, records its `SHA-256` in `design-log/` (preserving ledger integrity), and outputs the direct URL alongside a ready-to-paste Markdown snippet `![alt](url)`.
+
 ---
 
 ## 5. Configuration Files

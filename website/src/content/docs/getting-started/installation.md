@@ -63,23 +63,27 @@ git alp setup --non-interactive --max-backups 3 --allowed-actors "github-actions
 
 ---
 
-## 3. Configure Personal Credentials (`~/.alp/config`)
+## 3. Connect Cloud Storage (`git alp auth`)
 
-Designers configure their personal staging token **outside the Git repository** so secrets are never accidentally committed:
-
-```bash
-# Prompts securely without echoing the token to terminal history
-git alp config --token
-
-# Set your personal rclone staging path and GitHub handle
-git alp config --remote my-dropbox:alp-staging --github-user @your-handle
-```
-
-Credentials are stored in `~/.alp/config` with `0600` file permissions inside a `0700` directory. Inspect your masked configuration anytime:
+No manual `rclone` configuration is needed. Run the interactive onboarding wizard (similar to `gh auth login`):
 
 ```bash
-git alp config --show
+git alp auth
 ```
+
+Select your backend:
+1. **Dropbox (Browser OAuth):** Runs `rclone authorize "dropbox"`, creates an isolated `alp-dropbox` remote, and saves `~/.alp/config` (`0600`).
+2. **S3-Compatible Storage (Cloudflare R2, AWS S3, MinIO):** Prompts for Endpoint, Access Key ID, Secret Access Key, and Bucket Name and builds the `rclone` remote automatically.
+3. **Existing `rclone` Remote:** Lists existing remotes on your machine and connects one in seconds.
+
+Every `git alp auth` run finishes with a live **Connection Smoke Test** (upload, readback verify, delete) so you know your storage is ready immediately. Check or clear your session anytime:
+
+```bash
+git alp auth status
+git alp auth logout
+```
+
+*(Prefer manual token entry? `git alp config --token` and `git alp config --show` remain supported.)*
 
 ---
 

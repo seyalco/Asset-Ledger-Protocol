@@ -35,6 +35,15 @@ Interactive wizard to create or update `.alpconfig` in the repository root.
 
 ---
 
+### `git alp auth [login|status|logout]`
+Zero-friction storage onboarding wizard (`gh auth login`-style) supporting Dropbox browser OAuth, S3-compatible remotes (Cloudflare R2, AWS S3, MinIO), or existing `rclone` remotes, followed by a round-trip connection smoke test.
+
+- `git alp auth status [--test]`: Show connection status, masked credentials, and available `rclone` remotes (optionally re-running the smoke test).
+- `git alp auth logout [--purge-remote]`: Clear credentials from `~/.alp/config` (and optionally delete ALP-created `rclone` remotes).
+- Non-interactive flags: `--provider <dropbox|s3|existing|local>`, `--token`, `--s3-provider`, `--endpoint`, `--access-key`, `--secret-key`, `--bucket`, `--region`, `--folder`, `--remote`, `--github-user`, `--skip-test`.
+
+---
+
 ### `git alp config`
 Manages personal credentials **outside Git** in `~/.alp/config` (directory `0700`, file `0600`).
 
@@ -54,6 +63,15 @@ Computes `SHA-256` checksums, uploads via `rclone` to personal storage, prompts 
 - `--raw-target <rel-path>`: Override `TARGET_RAW_PATH` in the header.
 - `--remote <remote>`: Override personal `rclone` upload remote.
 - `--raw-url <url>` / `--export-url <url>`: Use pre-uploaded direct URLs instead of uploading.
+
+---
+
+### `git alp publish <file>`
+Uploads an image or media file to connected cloud/S3 storage, logs its `SHA-256` in `design-log/`, and prints a direct URL plus copyable `![name](url)` Markdown snippet.
+
+- `--name <id>`: Custom asset ID/name under `design-log/media/`.
+- `-m, --note <text>`: Optional changelog description.
+- `--remote <remote>`: Override upload remote.
 
 ---
 

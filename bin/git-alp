@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 DEFAULT_LOG_DIR = "design-log"
 DEFAULT_MAX_BACKUPS = 3
 DEFAULT_ALLOWED_ACTORS = "github-actions[bot]"
@@ -56,6 +56,10 @@ LOG_HISTORY_BANNER = (
 
 class ALPError(Exception):
     """Domain error raised for validation, security, or execution failures."""
+
+
+class StorageNotConfiguredError(ALPError):
+    """Raised when push/publish/sync requires storage auth that has not been configured."""
 
 
 @dataclasses.dataclass
@@ -530,6 +534,53 @@ def join_remote_path(remote_base: str, rel_path: str) -> str:
     return f"{remote_base.rstrip('/')}/{clean_rel}"
 
 
+def list_rclone_remotes(env: Optional[Dict[str, str]] = None) -> List[str]:
+    """Return configured rclone remote names (without trailing colon)."""
+    try:
+        res = run_rclone(["listremotes"], env=env)
+    except ALPError:
+        return []
+    if res.returncode != 0:
+        return []
+    return [line.strip().rstrip(":") for line in res.stdout.splitlines() if line.strip()]
+
+
+def get_rclone_remote_config(remote_name: str, env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Return key/value config for a named rclone remote, or {} if absent."""
+    clean = remote_name.strip().rstrip(":")
+    if not clean:
+        return {}
+    try:
+        res = run_rclone(["config", "dump"], env=env)
+    except ALPError:
+        return {}
+    if res.returncode != 0 or not res.stdout.strip():
+        return {}
+    try:
+        dumped = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return {}
+    entry = dumped.get(clean, {})
+    return {str(k): str(v) for k, v in entry.items()} if isinstance(entry, dict) else {}
+
+
+def _resolve_s3_endpoint_url(remote_target: str, env: Optional[Dict[str, str]] = None) -> Optional[str]:
+    """Construct an HTTPS URL if `remote_target` points to an S3 remote with an explicit endpoint."""
+    if ":" not in remote_target:
+        return None
+    remote_name, remote_path = remote_target.split(":", 1)
+    cfg = get_rclone_remote_config(remote_name, env=env)
+    if cfg.get("type", "").lower() != "s3":
+        return None
+    endpoint = cfg.get("endpoint", "").strip()
+    clean_path = remote_path.lstrip("/")
+    if not endpoint or not clean_path:
+        return None
+    if not endpoint.startswith(("http://", "https://")):
+        endpoint = f"https://{endpoint}"
+    return f"{endpoint.rstrip('/')}/{clean_path}"
+
+
 def upload_via_rclone(
     local_file: Path,
     remote_target: str,
@@ -548,10 +599,49 @@ def upload_via_rclone(
         link_res = run_rclone(["link", remote_target], env=env)
         if link_res.returncode == 0 and link_res.stdout.strip():
             return normalize_direct_url(link_res.stdout.strip().splitlines()[0])
+        s3_url = _resolve_s3_endpoint_url(remote_target, env=env)
+        if s3_url:
+            return s3_url
 
     if ":" not in remote_target:
         return Path(remote_target).resolve().as_uri()
     return remote_target
+
+
+def smoke_test_remote(
+    remote_target: str,
+    env: Optional[Dict[str, str]] = None,
+    emit: Callable[[str], None] = print,
+) -> Dict[str, Any]:
+    """
+    Upload a tiny temporary verification file, read it back to confirm round-trip access,
+    and immediately remove it from `remote_target`.
+    """
+    nonce = f"alp-smoke-{int(datetime.datetime.now(datetime.timezone.utc).timestamp())}-{os.getpid()}"
+    probe_name = f".{nonce}.txt"
+    remote_probe = join_remote_path(remote_target, probe_name)
+
+    with tempfile.TemporaryDirectory(prefix="alp_smoke_") as tmp_dir:
+        local_probe = Path(tmp_dir) / probe_name
+        local_probe.write_text(nonce, encoding="utf-8")
+
+        emit(f"[ALP] Running connection smoke test against {remote_target}...")
+        up = run_rclone(["copyto", str(local_probe), remote_probe], env=env)
+        if up.returncode != 0:
+            raise ALPError(f"Connection smoke test upload failed for {remote_target}:\n{up.stderr.strip()}")
+
+        try:
+            rd = run_rclone(["cat", remote_probe], env=env)
+            if rd.returncode != 0 or rd.stdout.strip() != nonce:
+                raise ALPError(
+                    f"Connection smoke test verification failed for {remote_target}:\n"
+                    f"{rd.stderr.strip() or 'payload mismatch'}"
+                )
+        finally:
+            run_rclone(["deletefile", remote_probe], env=env)
+
+    emit(f"[ALP] Connection smoke test PASSED for {remote_target}!")
+    return {"ok": True, "remote": remote_target}
 
 
 def download_uri_to_path(uri: str, dest_file: Path, env: Optional[Dict[str, str]] = None) -> None:
@@ -803,9 +893,9 @@ def perform_push(
         raw_url = normalize_direct_url(raw_url_override)
     else:
         if not remote_base:
-            raise ALPError(
-                "No personal upload remote or token configured.\n"
-                "Run `git alp config --token` or `git alp config --remote <remote:path>`, "
+            raise StorageNotConfiguredError(
+                "No storage remote or token configured.\n"
+                "Run `git alp auth` to connect Dropbox, S3, or an existing rclone remote, "
                 "or pass `--remote` / `--raw-url`."
             )
         remote_raw_target = join_remote_path(remote_base, rel_raw)
@@ -1094,6 +1184,448 @@ def perform_update(
 
 
 # ---------------------------------------------------------------------------
+# Zero-Friction Auth (`git alp auth`) & Quick Media Publish (`git alp publish`)
+# ---------------------------------------------------------------------------
+
+
+S3_PROVIDER_MAP = {
+    "r2": "Cloudflare",
+    "cloudflare": "Cloudflare",
+    "cloudflare r2": "Cloudflare",
+    "aws": "AWS",
+    "aws s3": "AWS",
+    "s3": "AWS",
+    "minio": "Minio",
+    "other": "Other",
+}
+
+
+def extract_rclone_oauth_token(raw_output: str) -> str:
+    """Extract the JSON OAuth token block emitted by `rclone authorize`."""
+    match = re.search(r"\{[^{}]*\"access_token\"[^{}]*\}", raw_output, re.DOTALL)
+    if match:
+        candidate = match.group(0).strip()
+        json.loads(candidate)  # validate JSON
+        return candidate
+    stripped = raw_output.strip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        json.loads(stripped)
+        return stripped
+    raise ALPError("Could not parse OAuth token JSON from `rclone authorize` output.")
+
+
+def configure_dropbox_auth(
+    token: Optional[str] = None,
+    remote_name: str = "alp-dropbox",
+    folder: str = "alp-staging",
+    github_user: Optional[str] = None,
+    skip_test: bool = False,
+    emit: Callable[[str], None] = print,
+) -> Dict[str, Any]:
+    """Authenticate Dropbox via `rclone authorize dropbox` (or token), create remote, and smoke-test."""
+    clean_remote = remote_name.strip().rstrip(":") or "alp-dropbox"
+    if not token or not token.strip():
+        emit("[ALP] Launching browser OAuth flow via `rclone authorize \"dropbox\"`...")
+        try:
+            auth_res = subprocess.run(
+                ["rclone", "authorize", "dropbox"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except FileNotFoundError as exc:
+            raise ALPError("`rclone` is required for Dropbox OAuth but was not found in PATH.") from exc
+        if auth_res.returncode != 0:
+            raise ALPError(
+                f"Dropbox OAuth failed:\n{auth_res.stderr.strip() or auth_res.stdout.strip()}"
+            )
+        token_json = extract_rclone_oauth_token(auth_res.stdout)
+        raw_token = token_json
+    else:
+        raw_token = token.strip()
+        token_json = (
+            raw_token
+            if raw_token.startswith("{")
+            else json.dumps({"access_token": raw_token, "token_type": "bearer"})
+        )
+
+    emit(f"[ALP] Creating isolated rclone Dropbox remote `{clean_remote}`...")
+    res = run_rclone(
+        ["config", "create", clean_remote, "dropbox", f"token={token_json}", "--non-interactive"]
+    )
+    if res.returncode != 0:
+        raise ALPError(f"Failed to configure rclone Dropbox remote:\n{res.stderr.strip()}")
+
+    clean_folder = folder.strip().strip("/")
+    remote_target = f"{clean_remote}:{clean_folder}" if clean_folder else f"{clean_remote}:"
+
+    cfg = load_user_config()
+    cfg["PERSONAL_PROVIDER"] = "dropbox"
+    cfg["PERSONAL_REMOTE"] = remote_target
+    cfg["PERSONAL_TOKEN"] = raw_token
+    if github_user and github_user.strip():
+        h = github_user.strip()
+        cfg["GITHUB_USERNAME"] = h if h.startswith("@") else f"@{h}"
+    cfg_path = save_user_config(cfg)
+    emit(f"[ALP] Saved Dropbox auth securely to {cfg_path} (mode 0600).")
+
+    smoke = {"ok": True, "skipped": True}
+    if not skip_test:
+        smoke = smoke_test_remote(remote_target, emit=emit)
+
+    return {
+        "connected": True,
+        "provider": "dropbox",
+        "remote": remote_target,
+        "config_path": str(cfg_path),
+        "smoke_test": smoke,
+    }
+
+
+def configure_s3_auth(
+    access_key: str,
+    secret_key: str,
+    bucket: str,
+    endpoint: str = "",
+    s3_provider: str = "Other",
+    region: str = "",
+    remote_name: str = "alp-s3",
+    prefix: str = "alp-assets",
+    github_user: Optional[str] = None,
+    skip_test: bool = False,
+    emit: Callable[[str], None] = print,
+) -> Dict[str, Any]:
+    """Create an S3-compatible rclone remote (R2, AWS S3, MinIO, etc.), save ~/.alp/config, and smoke-test."""
+    ak = access_key.strip()
+    sk = secret_key.strip()
+    bkt = bucket.strip().strip("/")
+    if not ak or not sk or not bkt:
+        raise ALPError("S3 configuration requires Access Key ID, Secret Access Key, and Bucket Name.")
+
+    clean_remote = remote_name.strip().rstrip(":") or "alp-s3"
+    mapped_provider = S3_PROVIDER_MAP.get(s3_provider.strip().lower(), s3_provider.strip() or "Other")
+    rclone_args = [
+        "config",
+        "create",
+        clean_remote,
+        "s3",
+        f"provider={mapped_provider}",
+        "env_auth=false",
+        f"access_key_id={ak}",
+        f"secret_access_key={sk}",
+    ]
+    if endpoint.strip():
+        rclone_args.append(f"endpoint={endpoint.strip()}")
+    if region.strip():
+        rclone_args.append(f"region={region.strip()}")
+    rclone_args.append("--non-interactive")
+
+    emit(f"[ALP] Creating rclone S3 remote `{clean_remote}` (provider={mapped_provider})...")
+    res = run_rclone(rclone_args)
+    if res.returncode != 0:
+        raise ALPError(f"Failed to configure rclone S3 remote:\n{res.stderr.strip()}")
+
+    clean_prefix = prefix.strip().strip("/")
+    remote_target = f"{clean_remote}:{bkt}/{clean_prefix}" if clean_prefix else f"{clean_remote}:{bkt}"
+
+    cfg = load_user_config()
+    cfg["PERSONAL_PROVIDER"] = "s3"
+    cfg["PERSONAL_REMOTE"] = remote_target
+    if endpoint.strip():
+        cfg["S3_ENDPOINT"] = endpoint.strip()
+    cfg["S3_BUCKET"] = bkt
+    if github_user and github_user.strip():
+        h = github_user.strip()
+        cfg["GITHUB_USERNAME"] = h if h.startswith("@") else f"@{h}"
+    cfg_path = save_user_config(cfg)
+    emit(f"[ALP] Saved S3 configuration securely to {cfg_path} (mode 0600).")
+
+    smoke = {"ok": True, "skipped": True}
+    if not skip_test:
+        smoke = smoke_test_remote(remote_target, emit=emit)
+
+    return {
+        "connected": True,
+        "provider": "s3",
+        "remote": remote_target,
+        "config_path": str(cfg_path),
+        "smoke_test": smoke,
+    }
+
+
+def configure_existing_remote_auth(
+    remote_spec: str,
+    provider: str = "",
+    github_user: Optional[str] = None,
+    skip_test: bool = False,
+    emit: Callable[[str], None] = print,
+) -> Dict[str, Any]:
+    """Attach an existing rclone remote (or local path) as the active ALP storage remote."""
+    target = remote_spec.strip()
+    if not target:
+        raise ALPError("Remote path cannot be empty.")
+
+    detected_provider = provider.strip().lower()
+    if not detected_provider:
+        if ":" in target:
+            rname = target.split(":", 1)[0]
+            rcfg = get_rclone_remote_config(rname)
+            detected_provider = rcfg.get("type", "rclone").lower()
+        else:
+            detected_provider = "local"
+
+    cfg = load_user_config()
+    cfg["PERSONAL_PROVIDER"] = detected_provider
+    cfg["PERSONAL_REMOTE"] = target
+    if github_user and github_user.strip():
+        h = github_user.strip()
+        cfg["GITHUB_USERNAME"] = h if h.startswith("@") else f"@{h}"
+    cfg_path = save_user_config(cfg)
+    emit(f"[ALP] Connected remote `{target}` ({detected_provider}) in {cfg_path} (mode 0600).")
+
+    smoke = {"ok": True, "skipped": True}
+    if not skip_test:
+        smoke = smoke_test_remote(target, emit=emit)
+
+    return {
+        "connected": True,
+        "provider": detected_provider,
+        "remote": target,
+        "config_path": str(cfg_path),
+        "smoke_test": smoke,
+    }
+
+
+def get_auth_status() -> Dict[str, Any]:
+    """Return non-sensitive summary of current storage authentication and available rclone remotes."""
+    cfg = load_user_config()
+    remotes = list_rclone_remotes()
+    remote = cfg.get("PERSONAL_REMOTE", "").strip()
+    token = cfg.get("PERSONAL_TOKEN", "").strip()
+    provider = cfg.get("PERSONAL_PROVIDER", "").strip() or ("dropbox" if token else "")
+    connected = bool(remote or token)
+    return {
+        "connected": connected,
+        "provider": provider or "none",
+        "remote": remote,
+        "has_token": bool(token),
+        "masked_token": mask_secret(token),
+        "github_username": cfg.get("GITHUB_USERNAME", ""),
+        "s3_endpoint": cfg.get("S3_ENDPOINT", ""),
+        "s3_bucket": cfg.get("S3_BUCKET", ""),
+        "rclone_available": shutil.which("rclone") is not None,
+        "rclone_remotes": remotes,
+        "config_path": str(get_user_config_path()),
+    }
+
+
+def perform_logout(purge_remote: bool = False, emit: Callable[[str], None] = print) -> Dict[str, Any]:
+    """Clear stored storage credentials from ~/.alp/config (and optionally ALP rclone remotes)."""
+    cfg = load_user_config()
+    for key in ("PERSONAL_TOKEN", "PERSONAL_REMOTE", "PERSONAL_PROVIDER", "S3_ENDPOINT", "S3_BUCKET"):
+        cfg.pop(key, None)
+    cfg_path = save_user_config(cfg)
+    emit(f"[ALP] Cleared storage credentials from {cfg_path}.")
+    if purge_remote:
+        for rname in ("alp-dropbox", "alp-s3"):
+            if rname in list_rclone_remotes():
+                run_rclone(["config", "delete", rname])
+                emit(f"[ALP] Deleted rclone remote `{rname}`.")
+    return {"connected": False, "config_path": str(cfg_path)}
+
+
+def interactive_auth_wizard(emit: Callable[[str], None] = print) -> Dict[str, Any]:
+    """Interactive storage onboarding wizard (`git alp auth`)."""
+    print("=======================================================")
+    print(" Asset Ledger Protocol (ALP) — Storage Auth Wizard")
+    print("=======================================================")
+    print("Select your storage backend:")
+    print("  1) Dropbox (Browser OAuth Flow via rclone)")
+    print("  2) S3-Compatible Storage (Cloudflare R2, AWS S3, MinIO)")
+    print("  3) Use Existing rclone Remote / Other Cloud")
+    choice = input("Choose [1-3] (default 1): ").strip() or "1"
+    gh_user = input("GitHub username for ledger attribution (optional, e.g. @sara): ").strip() or None
+
+    if choice == "1":
+        folder = input("Staging folder inside Dropbox [alp-staging]: ").strip() or "alp-staging"
+        manual = input("Press Enter for Browser OAuth, or paste an existing token: ").strip() or None
+        return configure_dropbox_auth(
+            token=manual,
+            folder=folder,
+            github_user=gh_user,
+            skip_test=False,
+            emit=emit,
+        )
+    if choice == "2":
+        s3_prov = input("S3 Provider (Cloudflare / AWS / Minio / Other) [Other]: ").strip() or "Other"
+        endpoint = input("S3 Endpoint URL (leave blank for standard AWS S3): ").strip()
+        access_key = input("Access Key ID: ").strip()
+        secret_key = getpass.getpass("Secret Access Key: ").strip()
+        bucket = input("Bucket Name: ").strip()
+        region = input("Region (optional, e.g. auto / us-east-1): ").strip()
+        prefix = input("Folder prefix inside bucket [alp-assets]: ").strip() or "alp-assets"
+        return configure_s3_auth(
+            access_key=access_key,
+            secret_key=secret_key,
+            bucket=bucket,
+            endpoint=endpoint,
+            s3_provider=s3_prov,
+            region=region,
+            prefix=prefix,
+            github_user=gh_user,
+            skip_test=False,
+            emit=emit,
+        )
+    if choice == "3":
+        remotes = list_rclone_remotes()
+        if remotes:
+            print("Available rclone remotes:")
+            for idx, rname in enumerate(remotes, start=1):
+                print(f"  {idx}) {rname}:")
+            sel = input("Pick a number or type remote:path (e.g. myremote:alp-assets): ").strip()
+            if sel.isdigit() and 1 <= int(sel) <= len(remotes):
+                chosen = remotes[int(sel) - 1]
+                sub = input(f"Folder inside `{chosen}:` [alp-assets]: ").strip() or "alp-assets"
+                remote_spec = f"{chosen}:{sub.strip('/')}"
+            else:
+                remote_spec = sel
+        else:
+            remote_spec = input("Enter rclone remote:path or local directory: ").strip()
+        return configure_existing_remote_auth(
+            remote_spec=remote_spec,
+            github_user=gh_user,
+            skip_test=False,
+            emit=emit,
+        )
+    raise ALPError(f"Invalid selection: {choice!r}. Choose 1, 2, or 3.")
+
+
+def _resolve_publish_remote(
+    explicit_remote: Optional[str],
+    user_cfg: Dict[str, str],
+    proj_cfg: Dict[str, str],
+    repo_root: Path,
+) -> Optional[str]:
+    if explicit_remote:
+        return explicit_remote.strip()
+    if user_cfg.get("PERSONAL_REMOTE", "").strip():
+        return user_cfg["PERSONAL_REMOTE"].strip()
+    if user_cfg.get("PERSONAL_TOKEN", "").strip():
+        return "alppersonal:alp-media"
+    if (repo_root / PROJECT_CONFIG_NAME).is_file():
+        configured_remotes = set(list_rclone_remotes())
+        for key in ("EXPORT_REMOTE", "DEFAULT_PERSONAL_REMOTE", "RAW_REMOTE"):
+            cand = proj_cfg.get(key, "").strip()
+            if not cand:
+                continue
+            if ":" not in cand or cand.split(":", 1)[0] in configured_remotes:
+                return cand
+    return None
+
+
+def perform_publish(
+    repo_root: Path,
+    file_path: Path,
+    name: Optional[str] = None,
+    note: str = "",
+    remote: Optional[str] = None,
+    emit: Callable[[str], None] = print,
+) -> Dict[str, Any]:
+    """
+    Upload a media/image file to connected cloud/S3 storage, log its SHA-256 in design-log/,
+    and return a direct URL + ready-to-paste Markdown snippet.
+    """
+    proj_cfg = load_project_config(repo_root)
+    user_cfg = load_user_config()
+    log_dir_name = proj_cfg["DESIGN_LOG_DIR"]
+
+    resolved = file_path.resolve()
+    if not resolved.is_file():
+        raise ALPError(f"Media file not found: {file_path}")
+
+    if name and name.strip():
+        clean_name = name.strip().lstrip("/")
+        if "." not in Path(clean_name).name and resolved.suffix:
+            clean_name = f"{clean_name}{resolved.suffix}"
+        rel_path = clean_name if "/" in clean_name else f"media/{clean_name}"
+    else:
+        try:
+            rel_path = resolved.relative_to(repo_root).as_posix()
+        except ValueError:
+            rel_path = f"media/{resolved.name}"
+
+    validate_safe_rel_path(rel_path, repo_root, label="TARGET_EXPORT_PATH")
+
+    remote_base = _resolve_publish_remote(remote, user_cfg, proj_cfg, repo_root)
+    if not remote_base:
+        raise StorageNotConfiguredError(
+            "No cloud/S3 storage remote configured for publishing.\n"
+            "Run `git alp auth` to connect Dropbox, S3, or an existing rclone remote."
+        )
+
+    sha = compute_sha256(resolved)
+    rclone_env = build_rclone_env(user_cfg, remote_base)
+    remote_target = join_remote_path(remote_base, rel_path)
+    emit(f"[ALP] Computing SHA-256: {sha}")
+    emit(f"[ALP] Publishing media via rclone -> {remote_target}")
+    direct_url = upload_via_rclone(resolved, remote_target, env=rclone_env, prefer_link=True)
+
+    log_path = repo_root / log_dir_name / f"{rel_path}.log"
+    author = detect_author(user_cfg, repo_root)
+    now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    clean_note = note.strip() or f"Published media asset ({resolved.name})."
+
+    if log_path.is_file():
+        asset_log = parse_log_file(log_path)
+        next_ver = (asset_log.latest.version + 1) if asset_log.latest else 1
+        asset_log.target_export_path = rel_path
+        asset_log.last_approver = author
+    else:
+        next_ver = 1
+        asset_log = AssetLog(
+            path=log_path,
+            target_raw_path=rel_path,
+            target_export_path=rel_path,
+            last_approver=author,
+            versions=[],
+        )
+
+    entry = VersionEntry(
+        version=next_ver,
+        date=now_utc,
+        author=author,
+        raw_sha256=sha,
+        export_sha256=sha,
+        raw_url=direct_url,
+        export_url=direct_url,
+        note=clean_note,
+    )
+    asset_log.versions.insert(0, entry)
+    write_log_file_atomic(asset_log)
+
+    rel_log = log_path
+    try:
+        rel_log = log_path.relative_to(repo_root)
+    except ValueError:
+        pass
+
+    alt_text = Path(rel_path).stem
+    markdown = f"![{alt_text}]({direct_url})"
+    emit(f"[ALP] Recorded [VERSION: {next_ver}] in {rel_log}")
+    emit(f"[ALP] Direct URL: {direct_url}")
+    emit(f"[ALP] Markdown:   {markdown}")
+    return {
+        "version": next_ver,
+        "sha256": sha,
+        "url": direct_url,
+        "markdown": markdown,
+        "alt": alt_text,
+        "log_path": str(rel_log),
+        "target_path": rel_path,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Subcommand Implementations
 # ---------------------------------------------------------------------------
 
@@ -1239,25 +1771,139 @@ def cmd_config(args: argparse.Namespace) -> int:
     return 0
 
 
+def _prompt_auth_on_missing_storage(exc: StorageNotConfiguredError) -> bool:
+    """In interactive TTY sessions, offer to run `git alp auth` immediately."""
+    print(f"[ALP] {exc}", file=sys.stderr)
+    if not sys.stdin.isatty():
+        return False
+    ans = input("[?] Would you like to run `git alp auth` now to connect storage? [Y/n]: ").strip().lower()
+    if ans in {"", "y", "yes"}:
+        interactive_auth_wizard()
+        return True
+    return False
+
+
+def cmd_auth(args: argparse.Namespace) -> int:
+    """Zero-friction storage onboarding wizard (`login`, `status`, `logout`)."""
+    action = getattr(args, "auth_action", "login") or "login"
+
+    if action == "status":
+        st = get_auth_status()
+        print("ALP Storage Auth Status:")
+        print(f"  Status:           {'Connected' if st['connected'] else 'Not Configured'}")
+        print(f"  Provider:         {st['provider']}")
+        print(f"  Personal Remote:  {st['remote'] or '(not set)'}")
+        print(f"  Personal Token:   {st['masked_token']}")
+        print(f"  GitHub Username:  {st['github_username'] or '(not set)'}")
+        print(f"  rclone Available: {'yes' if st['rclone_available'] else 'no'}")
+        print(f"  rclone Remotes:   {', '.join(st['rclone_remotes']) or '(none)'}")
+        if args.test:
+            if not st["remote"]:
+                raise StorageNotConfiguredError("Cannot run smoke test: no remote configured. Run `git alp auth`.")
+            smoke_test_remote(st["remote"], env=build_rclone_env(load_user_config(), st["remote"]))
+        return 0
+
+    if action == "logout":
+        perform_logout(purge_remote=bool(args.purge_remote))
+        return 0
+
+    # `login` action: non-interactive flags if --provider specified, else interactive wizard
+    if args.provider:
+        prov = args.provider.lower()
+        if prov == "dropbox":
+            configure_dropbox_auth(
+                token=args.token,
+                remote_name=args.remote_name or "alp-dropbox",
+                folder=args.folder or "alp-staging",
+                github_user=args.github_user,
+                skip_test=args.skip_test,
+            )
+            return 0
+        if prov == "s3":
+            if not args.access_key or not args.secret_key or not args.bucket:
+                raise ALPError("Non-interactive S3 auth requires --access-key, --secret-key, and --bucket.")
+            configure_s3_auth(
+                access_key=args.access_key,
+                secret_key=args.secret_key,
+                bucket=args.bucket,
+                endpoint=args.endpoint or "",
+                s3_provider=args.s3_provider or "Other",
+                region=args.region or "",
+                remote_name=args.remote_name or "alp-s3",
+                prefix=args.folder or "alp-assets",
+                github_user=args.github_user,
+                skip_test=args.skip_test,
+            )
+            return 0
+        if prov in {"existing", "local"}:
+            if not args.remote:
+                raise ALPError(f"`--provider {prov}` requires `--remote <remote:path or local_dir>`.")
+            configure_existing_remote_auth(
+                remote_spec=args.remote,
+                provider="" if prov == "existing" else "local",
+                github_user=args.github_user,
+                skip_test=args.skip_test,
+            )
+            return 0
+        raise ALPError(f"Unsupported auth provider: {args.provider!r}")
+
+    interactive_auth_wizard()
+    return 0
+
+
 def cmd_push(args: argparse.Namespace) -> int:
     """Hash raw/export files, upload to personal storage via rclone, and record new version in .log."""
     repo_root = find_repo_root()
     note = args.note or input("[?] Enter change description (NOTE): ").strip()
-    result = perform_push(
-        repo_root=repo_root,
-        raw_file=Path(args.raw_file),
-        export_file=Path(args.export_file) if args.export_file else None,
-        note=note,
-        log_override=Path(args.log) if args.log else None,
-        raw_target=args.raw_target,
-        remote=args.remote,
-        raw_url_override=args.raw_url,
-        export_url_override=args.export_url,
-    )
+
+    def _run() -> Dict[str, Any]:
+        return perform_push(
+            repo_root=repo_root,
+            raw_file=Path(args.raw_file),
+            export_file=Path(args.export_file) if args.export_file else None,
+            note=note,
+            log_override=Path(args.log) if args.log else None,
+            raw_target=args.raw_target,
+            remote=args.remote,
+            raw_url_override=args.raw_url,
+            export_url_override=args.export_url,
+        )
+
+    try:
+        result = _run()
+    except StorageNotConfiguredError as exc:
+        if _prompt_auth_on_missing_storage(exc):
+            result = _run()
+        else:
+            return 1
+
     print(
         f"[ALP] Next step: git add {result['log_path']} && "
         f"git commit -m \"assets: update {Path(args.raw_file).name} (v{result['version']})\""
     )
+    return 0
+
+
+def cmd_publish(args: argparse.Namespace) -> int:
+    """Upload a media/image file to cloud/S3 storage, log SHA-256, and print Markdown snippet."""
+    repo_root = find_repo_root()
+
+    def _run() -> Dict[str, Any]:
+        return perform_publish(
+            repo_root=repo_root,
+            file_path=Path(args.file),
+            name=args.name,
+            note=args.note or "",
+            remote=args.remote,
+        )
+
+    try:
+        _run()
+    except StorageNotConfiguredError as exc:
+        if _prompt_auth_on_missing_storage(exc):
+            _run()
+        else:
+            return 1
     return 0
 
 
@@ -1356,7 +2002,10 @@ def cmd_sync(args: argparse.Namespace) -> int:
     """Recursively scan design-log/ and bulk-sync lightweight exported assets with SHA-256 verification."""
     repo_root = find_repo_root()
     summary = perform_sync(repo_root=repo_root, force=args.force)
-    return 1 if summary["failed"] > 0 else 0
+    if summary["failed"] > 0:
+        print("[ALP] Tip: If a remote is not configured yet, run `git alp auth`.", file=sys.stderr)
+        return 1
+    return 0
 
 
 def cmd_update(args: argparse.Namespace) -> int:
@@ -1471,6 +2120,7 @@ class ALPStudioState:
         return {
             "repo_label": root.name,
             "config": proj_cfg,
+            "auth": get_auth_status(),
             "assets": assets,
             "total_versions": total_versions,
             "contributors": contributors,
@@ -1572,6 +2222,10 @@ def make_alp_handler(state: ALPStudioState) -> type[http.server.BaseHTTPRequestH
                     self.wfile.write(data)
                     return
 
+                if parsed.path == "/api/auth/status":
+                    self._send_json(200, {"ok": True, **get_auth_status()})
+                    return
+
                 if parsed.path == "/api/settings":
                     with state.lock:
                         root = state.repo_root
@@ -1603,6 +2257,101 @@ def make_alp_handler(state: ALPStudioState) -> type[http.server.BaseHTTPRequestH
             parsed = urllib.parse.urlparse(self.path)
             try:
                 body = self._read_json_body()
+
+                if parsed.path == "/api/auth/connect":
+                    mode = str(body.get("provider", "")).strip().lower()
+                    skip_test = bool(body.get("skip_test", False))
+                    gh_user = str(body.get("github_user", "")).strip() or None
+                    logs: List[str] = []
+                    cmd_str = f"git alp auth --provider {mode or 'unknown'}"
+                    try:
+                        if mode == "dropbox":
+                            res = configure_dropbox_auth(
+                                token=str(body.get("token", "")).strip() or None,
+                                remote_name=str(body.get("remote_name", "alp-dropbox")).strip() or "alp-dropbox",
+                                folder=str(body.get("folder", "alp-staging")).strip() or "alp-staging",
+                                github_user=gh_user,
+                                skip_test=skip_test,
+                                emit=logs.append,
+                            )
+                        elif mode == "s3":
+                            res = configure_s3_auth(
+                                access_key=str(body.get("access_key", "")),
+                                secret_key=str(body.get("secret_key", "")),
+                                bucket=str(body.get("bucket", "")),
+                                endpoint=str(body.get("endpoint", "")),
+                                s3_provider=str(body.get("s3_provider", "Other")),
+                                region=str(body.get("region", "")),
+                                remote_name=str(body.get("remote_name", "alp-s3")).strip() or "alp-s3",
+                                prefix=str(body.get("folder", "alp-assets")).strip(),
+                                github_user=gh_user,
+                                skip_test=skip_test,
+                                emit=logs.append,
+                            )
+                        elif mode in {"existing", "local"}:
+                            res = configure_existing_remote_auth(
+                                remote_spec=str(body.get("remote", "")),
+                                provider="" if mode == "existing" else "local",
+                                github_user=gh_user,
+                                skip_test=skip_test,
+                                emit=logs.append,
+                            )
+                        else:
+                            raise ALPError(f"Unsupported storage mode: {mode!r}")
+
+                        audit = state.add_audit(cmd_str, True, "\n".join(logs))
+                        self._send_json(200, {"ok": True, **res, "command": cmd_str, "audit": audit})
+                    except ALPError as exc:
+                        state.add_audit(cmd_str, False, "\n".join([*logs, str(exc)]))
+                        raise
+                    return
+
+                if parsed.path == "/api/auth/logout":
+                    purge = bool(body.get("purge_remote", False))
+                    logs = []
+                    res = perform_logout(purge_remote=purge, emit=logs.append)
+                    audit = state.add_audit("git alp auth logout", True, "\n".join(logs))
+                    self._send_json(200, {"ok": True, **res, "command": "git alp auth logout", "audit": audit})
+                    return
+
+                if parsed.path == "/api/publish":
+                    with state.lock:
+                        root = state.repo_root
+                    name_val = str(body.get("name", "")).strip() or None
+                    note_val = str(body.get("note", "")).strip()
+                    remote_val = str(body.get("remote", "")).strip() or None
+                    logs = []
+                    with tempfile.TemporaryDirectory(prefix="alp_web_pub_") as stage_dir:
+                        stage = Path(stage_dir)
+                        file_b64 = body.get("file_content_b64")
+                        file_path_str = str(body.get("file_path", "")).strip()
+                        if file_b64:
+                            fname = Path(str(body.get("filename", "")).strip()).name
+                            if not fname or fname in {".", ".."}:
+                                raise ALPError("Invalid uploaded filename.")
+                            target_file = stage / fname
+                            target_file.write_bytes(base64.b64decode(file_b64, validate=True))
+                        elif file_path_str:
+                            target_file = validate_safe_rel_path(file_path_str, root, label="file_path")
+                        else:
+                            raise ALPError("Provide either an uploaded file or a workspace `file_path`.")
+
+                        cmd_str = f"git alp publish {name_val or target_file.name}"
+                        try:
+                            res = perform_publish(
+                                repo_root=root,
+                                file_path=target_file,
+                                name=name_val,
+                                note=note_val,
+                                remote=remote_val,
+                                emit=logs.append,
+                            )
+                            audit = state.add_audit(cmd_str, True, "\n".join(logs))
+                            self._send_json(200, {"ok": True, **res, "command": cmd_str, "audit": audit})
+                        except ALPError as exc:
+                            state.add_audit(cmd_str, False, "\n".join([*logs, str(exc)]))
+                            raise
+                    return
 
                 if parsed.path == "/api/fetch":
                     asset_id = str(body.get("id", "")).strip()
@@ -1720,6 +2469,10 @@ def make_alp_handler(state: ALPStudioState) -> type[http.server.BaseHTTPRequestH
                         except ALPError as exc:
                             state.add_audit(cmd_str, False, "\n".join([*logs, str(exc)]))
                             raise
+                    return
+
+                if parsed.path == "/api/auth/status":
+                    self._send_json(200, {"ok": True, **get_auth_status()})
                     return
 
                 if parsed.path == "/api/settings":
@@ -2010,6 +2763,18 @@ ALP_STUDIO_HTML = r"""<!DOCTYPE html>
   .empty {
     text-align: center; padding: 48px 20px; border: 1px dashed var(--border); border-radius: 14px; color: var(--muted);
   }
+  .dropzone {
+    border: 2px dashed var(--border); border-radius: 12px; padding: 22px; text-align: center;
+    background: var(--surface-2); cursor: pointer; transition: border-color .15s, background .15s; margin-bottom: 12px;
+  }
+  .dropzone.dragover { border-color: var(--accent); background: rgba(99,102,241,0.12); }
+  .auth-card {
+    border: 1px solid var(--border); background: var(--surface-2); border-radius: 12px; padding: 14px; margin-bottom: 16px;
+  }
+  .code-box {
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px; font-family: var(--mono); font-size: 12px; word-break: break-all;
+  }
 </style>
 </head>
 <body>
@@ -2017,12 +2782,13 @@ ALP_STUDIO_HTML = r"""<!DOCTYPE html>
     <div class="brand">
       <div class="brand-badge">ALP</div>
       <div>
-        <h1>ALP Studio <span class="pill accent">LOCAL</span></h1>
+        <h1>ALP Studio <span class="pill accent">LOCAL</span> <span id="authStatusPill" class="pill warn" style="cursor:pointer;" onclick="openSettingsModal()">Storage: Checking...</span></h1>
         <small id="repoLabel">Loading workspace...</small>
       </div>
     </div>
     <div class="actions">
       <button id="btnSync" class="btn" onclick="runSync()">Sync Exports</button>
+      <button id="btnPublish" class="btn ok" onclick="openPublishModal()">+ Publish Media</button>
       <button id="btnPush" class="btn primary" onclick="openPushModal()">+ Push Version</button>
       <button class="btn" onclick="openSettingsModal()">Settings & Tokens</button>
       <button class="btn" onclick="toggleTheme()" title="Toggle Dark/Light Mode" id="btnTheme">Light Mode</button>
@@ -2114,14 +2880,99 @@ ALP_STUDIO_HTML = r"""<!DOCTYPE html>
     </div>
   </div>
 
+  <!-- Quick Publish Media Modal -->
+  <div id="publishModal" class="modal-backdrop" onclick="if(event.target===this) closeModal('publishModal')">
+    <div class="modal">
+      <div class="modal-head">
+        <h2>Quick Publish Media (Upload & Get Markdown)</h2>
+        <button class="btn" onclick="closeModal('publishModal')">Close</button>
+      </div>
+      <div class="modal-body">
+        <form onsubmit="submitPublish(event)">
+          <div id="pubDropzone" class="dropzone" onclick="document.getElementById('pubFile').click()">
+            <div id="pubDropLabel">Drag & drop an image/media file here, or click to select</div>
+            <input id="pubFile" type="file" style="display:none;" onchange="onPubFileChosen()" />
+          </div>
+          <div class="two-col">
+            <div class="form-row"><label>OR Local Workspace Path</label><input id="pubPath" type="text" placeholder="docs/images/diagram.png" /></div>
+            <div class="form-row"><label>Asset Name / ID (Optional)</label><input id="pubName" type="text" placeholder="hero-banner" /></div>
+          </div>
+          <div class="two-col">
+            <div class="form-row"><label>Note (Optional)</label><input id="pubNote" type="text" placeholder="Documentation screenshot" /></div>
+            <div class="form-row"><label>Remote Override (Optional)</label><input id="pubRemote" type="text" placeholder="Leave blank to use connected storage" /></div>
+          </div>
+          <button id="btnPubSubmit" class="btn ok" type="submit">Upload, Verify SHA-256 & Generate Markdown</button>
+        </form>
+        <div id="pubResult" style="display:none; margin-top:16px;">
+          <div class="form-row"><label>Direct URL</label><div class="code-box" id="pubResultUrl"></div></div>
+          <div class="form-row">
+            <label>Ready-to-Paste Markdown</label>
+            <div style="display:flex; gap:8px; align-items:center;">
+              <div class="code-box" id="pubResultMd" style="flex:1;"></div>
+              <button class="btn primary" type="button" onclick="copyPublishMd()">Copy Markdown</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Settings Modal -->
   <div id="settingsModal" class="modal-backdrop" onclick="if(event.target===this) closeModal('settingsModal')">
     <div class="modal">
       <div class="modal-head">
-        <h2>Project Settings (.alpconfig) & Personal Credentials (~/.alp/config)</h2>
+        <h2>Quick Storage Connect, Project Settings & Tokens</h2>
         <button class="btn" onclick="closeModal('settingsModal')">Close</button>
       </div>
       <div class="modal-body">
+        <div class="auth-card">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px;">
+            <h3 style="margin:0;">Quick Storage Connect (Zero-Friction Auth)</h3>
+            <span id="modalAuthBadge" class="pill warn">Not Configured</span>
+          </div>
+          <div class="two-col">
+            <div class="form-row">
+              <label>Storage Provider</label>
+              <select id="qcProvider" onchange="renderQuickConnectFields()">
+                <option value="dropbox">Dropbox (Token / Browser OAuth)</option>
+                <option value="s3">S3-Compatible (Cloudflare R2 / AWS S3 / MinIO)</option>
+                <option value="existing">Existing rclone Remote / Local</option>
+              </select>
+            </div>
+            <div class="form-row"><label>GitHub Username (Optional)</label><input id="qcGh" type="text" placeholder="@sara-designer" /></div>
+          </div>
+
+          <div id="qcFieldsDropbox">
+            <div class="two-col">
+              <div class="form-row"><label>Dropbox Token (leave blank for `rclone authorize`)</label><input id="qcDbxToken" type="password" placeholder="Paste token or leave empty for OAuth..." /></div>
+              <div class="form-row"><label>Staging Folder</label><input id="qcDbxFolder" type="text" value="alp-staging" /></div>
+            </div>
+          </div>
+
+          <div id="qcFieldsS3" style="display:none;">
+            <div class="two-col">
+              <div class="form-row"><label>S3 Provider</label><input id="qcS3Prov" type="text" value="Cloudflare" placeholder="Cloudflare / AWS / Minio / Other" /></div>
+              <div class="form-row"><label>Endpoint URL</label><input id="qcS3Endpoint" type="text" placeholder="https://<account>.r2.cloudflarestorage.com" /></div>
+              <div class="form-row"><label>Access Key ID</label><input id="qcS3Ak" type="text" /></div>
+              <div class="form-row"><label>Secret Access Key</label><input id="qcS3Sk" type="password" /></div>
+              <div class="form-row"><label>Bucket Name</label><input id="qcS3Bucket" type="text" placeholder="my-alp-assets" /></div>
+              <div class="form-row"><label>Folder Prefix</label><input id="qcS3Prefix" type="text" value="alp-assets" /></div>
+            </div>
+          </div>
+
+          <div id="qcFieldsExisting" style="display:none;">
+            <div class="two-col">
+              <div class="form-row"><label>Existing rclone Remotes</label><select id="qcExistingSelect" onchange="document.getElementById('qcExistingSpec').value = this.value ? (this.value + ':alp-assets') : ''"></select></div>
+              <div class="form-row"><label>Remote:Path or Local Dir</label><input id="qcExistingSpec" type="text" placeholder="my-remote:alp-assets" /></div>
+            </div>
+          </div>
+
+          <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:6px;">
+            <button id="btnQuickConnect" class="btn ok" type="button" onclick="submitQuickConnect()">Test & Connect</button>
+            <button class="btn" type="button" onclick="submitAuthLogout()">Disconnect</button>
+          </div>
+        </div>
+
         <form onsubmit="submitSettings(event)">
           <h3>Project Configuration (.alpconfig)</h3>
           <div class="two-col">
@@ -2201,6 +3052,15 @@ async function refreshState() {
   try {
     STATE = await api('/api/state');
     document.getElementById('repoLabel').textContent = STATE.repo_label || '';
+    const auth = STATE.auth || {};
+    const authPill = document.getElementById('authStatusPill');
+    if (auth.connected) {
+      authPill.className = 'pill ok';
+      authPill.textContent = `Storage: Connected (${auth.provider})`;
+    } else {
+      authPill.className = 'pill warn';
+      authPill.textContent = 'Storage: Not Configured';
+    }
 
     const assets = STATE.assets || [];
     document.getElementById('statAssets').textContent = assets.length;
@@ -2428,7 +3288,7 @@ async function submitPush(ev) {
 
 async function openSettingsModal() {
   try {
-    const s = await api('/api/settings');
+    const [s, a] = await Promise.all([api('/api/settings'), api('/api/auth/status')]);
     document.getElementById('cfgLogDir').value = s.project.DESIGN_LOG_DIR || 'design-log';
     document.getElementById('cfgMaxBackups').value = s.project.MAX_BACKUPS || '3';
     document.getElementById('cfgActors').value = s.project.ALLOWED_ACTORS || '';
@@ -2440,9 +3300,143 @@ async function openSettingsModal() {
     document.getElementById('usrRemote').value = s.user.PERSONAL_REMOTE || '';
     document.getElementById('usrProvider').value = s.user.PERSONAL_PROVIDER || 'dropbox';
     document.getElementById('usrGh').value = s.user.GITHUB_USERNAME || '';
+    document.getElementById('qcGh').value = a.github_username || '';
+
+    const badge = document.getElementById('modalAuthBadge');
+    badge.className = a.connected ? 'pill ok' : 'pill warn';
+    badge.textContent = a.connected ? `Connected (${a.provider}: ${a.remote || 'token'})` : 'Not Configured';
+
+    const sel = document.getElementById('qcExistingSelect');
+    sel.innerHTML = '<option value="">-- Select remote --</option>' +
+      (a.rclone_remotes || []).map(r => `<option value="${esc(r)}">${esc(r)}:</option>`).join('');
+    renderQuickConnectFields();
     openModal('settingsModal');
   } catch (err) {
     showBanner(err.message, 'err');
+  }
+}
+
+function renderQuickConnectFields() {
+  const mode = document.getElementById('qcProvider').value;
+  document.getElementById('qcFieldsDropbox').style.display = mode === 'dropbox' ? 'block' : 'none';
+  document.getElementById('qcFieldsS3').style.display = mode === 's3' ? 'block' : 'none';
+  document.getElementById('qcFieldsExisting').style.display = mode === 'existing' ? 'block' : 'none';
+}
+
+async function submitQuickConnect() {
+  const btn = document.getElementById('btnQuickConnect');
+  btn.disabled = true;
+  try {
+    const mode = document.getElementById('qcProvider').value;
+    const payload = {
+      provider: mode,
+      github_user: document.getElementById('qcGh').value.trim(),
+    };
+    if (mode === 'dropbox') {
+      payload.token = document.getElementById('qcDbxToken').value.trim();
+      payload.folder = document.getElementById('qcDbxFolder').value.trim();
+    } else if (mode === 's3') {
+      payload.s3_provider = document.getElementById('qcS3Prov').value.trim();
+      payload.endpoint = document.getElementById('qcS3Endpoint').value.trim();
+      payload.access_key = document.getElementById('qcS3Ak').value.trim();
+      payload.secret_key = document.getElementById('qcS3Sk').value.trim();
+      payload.bucket = document.getElementById('qcS3Bucket').value.trim();
+      payload.folder = document.getElementById('qcS3Prefix').value.trim();
+    } else {
+      payload.remote = document.getElementById('qcExistingSpec').value.trim();
+    }
+    showBanner('Connecting storage and running smoke test...', 'ok');
+    const res = await api('/api/auth/connect', {
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload)
+    });
+    showBanner(`Connected & Smoke Test Passed -> ${res.remote}`, 'ok');
+    await openSettingsModal();
+    await refreshState();
+  } catch (err) {
+    showBanner(err.message, 'err');
+    await refreshState();
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function submitAuthLogout() {
+  try {
+    await api('/api/auth/logout', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' });
+    showBanner('Disconnected storage credentials from ~/.alp/config.', 'ok');
+    await openSettingsModal();
+    await refreshState();
+  } catch (err) {
+    showBanner(err.message, 'err');
+  }
+}
+
+let PUB_DROPPED_FILE = null;
+function openPublishModal() {
+  PUB_DROPPED_FILE = null;
+  document.getElementById('pubFile').value = '';
+  document.getElementById('pubDropLabel').textContent = 'Drag & drop an image/media file here, or click to select';
+  document.getElementById('pubResult').style.display = 'none';
+  openModal('publishModal');
+}
+function onPubFileChosen() {
+  const f = document.getElementById('pubFile').files[0];
+  if (f) {
+    PUB_DROPPED_FILE = f;
+    document.getElementById('pubDropLabel').textContent = `Selected: ${f.name} (${f.size} bytes)`;
+  }
+}
+(function setupDropzone() {
+  const dz = document.getElementById('pubDropzone');
+  if (!dz) return;
+  dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('dragover'); });
+  dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
+  dz.addEventListener('drop', e => {
+    e.preventDefault(); dz.classList.remove('dragover');
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
+      PUB_DROPPED_FILE = e.dataTransfer.files[0];
+      document.getElementById('pubDropLabel').textContent = `Dropped: ${PUB_DROPPED_FILE.name} (${PUB_DROPPED_FILE.size} bytes)`;
+    }
+  });
+})();
+
+async function submitPublish(ev) {
+  ev.preventDefault();
+  const btn = document.getElementById('btnPubSubmit');
+  btn.disabled = true;
+  try {
+    const file = PUB_DROPPED_FILE || document.getElementById('pubFile').files[0];
+    const payload = {
+      file_path: document.getElementById('pubPath').value.trim(),
+      name: document.getElementById('pubName').value.trim(),
+      note: document.getElementById('pubNote').value.trim(),
+      remote: document.getElementById('pubRemote').value.trim(),
+    };
+    if (file) {
+      payload.filename = file.name;
+      payload.file_content_b64 = await fileToBase64(file);
+    }
+    const res = await api('/api/publish', {
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload)
+    });
+    document.getElementById('pubResultUrl').textContent = res.url;
+    document.getElementById('pubResultMd').textContent = res.markdown;
+    document.getElementById('pubResult').style.display = 'block';
+    showBanner(`Published ${res.target_path} (SHA-256: ${res.sha256.slice(0,16)}...)`, 'ok');
+    await refreshState();
+  } catch (err) {
+    showBanner(err.message, 'err');
+    await refreshState();
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function copyPublishMd() {
+  const txt = document.getElementById('pubResultMd').textContent || '';
+  if (navigator.clipboard && txt) {
+    await navigator.clipboard.writeText(txt);
+    showBanner('Copied Markdown snippet to clipboard!', 'ok');
   }
 }
 
@@ -2524,6 +3518,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--show", action="store_true", help="Display current personal configuration")
     p_cfg.set_defaults(func=cmd_config)
 
+    p_auth = sub.add_parser("auth", help="Interactive onboarding & authentication for Dropbox, S3, or rclone.")
+    p_auth.add_argument(
+        "auth_action",
+        nargs="?",
+        choices=["login", "status", "logout"],
+        default="login",
+        help="Auth action: login (default), status, or logout",
+    )
+    p_auth.add_argument("--provider", choices=["dropbox", "s3", "existing", "local"], help="Storage backend type")
+    p_auth.add_argument("--token", help="Dropbox token (skips browser OAuth)")
+    p_auth.add_argument("--s3-provider", help="S3 provider (Cloudflare, AWS, Minio, Other)")
+    p_auth.add_argument("--endpoint", help="S3 endpoint URL")
+    p_auth.add_argument("--access-key", help="S3 Access Key ID")
+    p_auth.add_argument("--secret-key", help="S3 Secret Access Key")
+    p_auth.add_argument("--bucket", help="S3 bucket name")
+    p_auth.add_argument("--region", help="S3 region")
+    p_auth.add_argument("--remote-name", help="Name for created rclone remote (default: alp-dropbox / alp-s3)")
+    p_auth.add_argument("--folder", help="Subfolder/prefix inside remote")
+    p_auth.add_argument("--remote", help="Existing rclone remote:path or local directory")
+    p_auth.add_argument("--github-user", help="Your GitHub username (e.g. @sara-designer)")
+    p_auth.add_argument("--skip-test", action="store_true", help="Skip connection smoke test")
+    p_auth.add_argument("--test", action="store_true", help="Run smoke test during `auth status`")
+    p_auth.add_argument("--purge-remote", action="store_true", help="Delete ALP-created rclone remotes on `logout`")
+    p_auth.set_defaults(func=cmd_auth)
+
     p_push = sub.add_parser("push", help="Hash, upload to personal storage, and log a new asset version.")
     p_push.add_argument("raw_file", help="Path to local raw asset file (e.g. characters/hero.kra)")
     p_push.add_argument("export_file", nargs="?", help="Optional path to exported lightweight asset (e.g. hero.png)")
@@ -2534,6 +3553,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_push.add_argument("--raw-url", help="Use an already-uploaded RAW_URL instead of uploading")
     p_push.add_argument("--export-url", help="Use an already-uploaded EXPORT_URL instead of uploading")
     p_push.set_defaults(func=cmd_push)
+
+    p_pub = sub.add_parser("publish", help="Upload media file to cloud/S3, log SHA-256, and print Markdown snippet.")
+    p_pub.add_argument("file", help="Path to image or media file to publish")
+    p_pub.add_argument("--name", help="Optional asset ID/name under design-log/media/")
+    p_pub.add_argument("-m", "--note", help="Optional description note")
+    p_pub.add_argument("--remote", help="Override upload remote")
+    p_pub.set_defaults(func=cmd_publish)
 
     p_list = sub.add_parser("list", help="List all assets in design-log/ (grep-friendly).")
     p_list.set_defaults(func=cmd_list)

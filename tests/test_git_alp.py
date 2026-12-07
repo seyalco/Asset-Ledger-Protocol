@@ -37,6 +37,7 @@ class GitAlpTestSuite(unittest.TestCase):
         self.proj = self.root / "project"
         self.proj.mkdir()
         self.alp_home = self.root / "alp_home"
+        self.rclone_conf = self.root / "rclone.conf"
         self.global_gitconfig = self.root / "gitconfig"
         self.personal_remote = self.root / "personal_cloud"
         self.central_raw = self.root / "central_dropbox"
@@ -46,6 +47,7 @@ class GitAlpTestSuite(unittest.TestCase):
 
         self.env = os.environ.copy()
         self.env["ALP_HOME"] = str(self.alp_home)
+        self.env["RCLONE_CONFIG"] = str(self.rclone_conf)
         self.env["GIT_CONFIG_GLOBAL"] = str(self.global_gitconfig)
         self.env["GIT_AUTHOR_NAME"] = "Sara Designer"
         self.env["GIT_AUTHOR_EMAIL"] = "sara@example.com"
@@ -75,7 +77,7 @@ class GitAlpTestSuite(unittest.TestCase):
             ["python3", str(GIT_ALP_BIN), *args],
             cwd=str(cwd or self.proj),
             env=self.env,
-            input=stdin_text,
+            input=stdin_text if stdin_text is not None else "",
             capture_output=True,
             text=True,
             check=False,
@@ -307,7 +309,9 @@ class GitAlpTestSuite(unittest.TestCase):
         spec.loader.exec_module(mod)
 
         old_alp_home = os.environ.get("ALP_HOME")
+        old_rclone_cfg = os.environ.get("RCLONE_CONFIG")
         os.environ["ALP_HOME"] = str(self.alp_home)
+        os.environ["RCLONE_CONFIG"] = str(self.rclone_conf)
         server, _state = mod.start_gui_server(self.proj, host="127.0.0.1", port=0)
         port = server.server_address[1]
         base_url = f"http://127.0.0.1:{port}"
@@ -322,7 +326,8 @@ class GitAlpTestSuite(unittest.TestCase):
                 with urllib.request.urlopen(req, timeout=10) as resp:
                     return resp.status, json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as err:
-                return err.code, json.loads(err.read().decode("utf-8"))
+                with err:
+                    return err.code, json.loads(err.read().decode("utf-8"))
 
         try:
             # 3. GET / serves self-contained HTML with security headers
@@ -436,6 +441,51 @@ class GitAlpTestSuite(unittest.TestCase):
             self.assertEqual(tamper_code, 400)
             self.assertIn("SHA-256 mismatch", tamper_res["error"])
             self.assertFalse((self.proj / "Downloaded_Assets" / "characters" / "hero.kra").exists())
+
+            # 9. GUI Auth Status, Quick Storage Connect, Publish Media & Logout
+            auth_st_code, auth_st = http_json("/api/auth/status")
+            self.assertEqual(auth_st_code, 200)
+            self.assertTrue(auth_st["connected"])
+
+            conn_code, conn_res = http_json(
+                "/api/auth/connect",
+                method="POST",
+                payload={
+                    "provider": "local",
+                    "remote": str(self.personal_remote),
+                    "github_user": "@sara-designer",
+                },
+            )
+            self.assertEqual(conn_code, 200, conn_res)
+            self.assertTrue(conn_res["smoke_test"]["ok"])
+
+            pub_bytes = b"\x89PNG\r\n\x1a\nPUBLISHED_MEDIA"
+            pub_code, pub_res = http_json(
+                "/api/publish",
+                method="POST",
+                payload={
+                    "filename": "banner.png",
+                    "file_content_b64": base64.b64encode(pub_bytes).decode("ascii"),
+                    "name": "docs-banner",
+                    "note": "Web docs banner",
+                },
+            )
+            self.assertEqual(pub_code, 200, pub_res)
+            self.assertEqual(pub_res["sha256"], sha256_bytes(pub_bytes))
+            self.assertIn("![docs-banner](", pub_res["markdown"])
+            self.assertTrue((self.proj / "design-log" / "media" / "docs-banner.png.log").is_file())
+
+            bad_pub_code, bad_pub = http_json(
+                "/api/publish",
+                method="POST",
+                payload={"file_path": "../../etc/passwd"},
+            )
+            self.assertEqual(bad_pub_code, 400)
+            self.assertIn("security error", bad_pub["error"].lower())
+
+            lo_code, lo_res = http_json("/api/auth/logout", method="POST", payload={})
+            self.assertEqual(lo_code, 200, lo_res)
+            self.assertFalse(lo_res["connected"])
         finally:
             server.shutdown()
             server.server_close()
@@ -443,6 +493,92 @@ class GitAlpTestSuite(unittest.TestCase):
                 os.environ.pop("ALP_HOME", None)
             else:
                 os.environ["ALP_HOME"] = old_alp_home
+            if old_rclone_cfg is None:
+                os.environ.pop("RCLONE_CONFIG", None)
+            else:
+                os.environ["RCLONE_CONFIG"] = old_rclone_cfg
+
+    def test_auth_s3_creation_smoke_test_and_publish_cli(self) -> None:
+        # 1. Smart guidance when storage is unconfigured
+        raw_src = self.proj / "art" / "logo.kra"
+        raw_src.parent.mkdir(parents=True)
+        raw_src.write_bytes(b"LOGO_RAW")
+        unconf_push = self.run_alp(["push", str(raw_src), "-m", "test"])
+        self.assertNotEqual(unconf_push.returncode, 0)
+        self.assertIn("git alp auth", unconf_push.stderr)
+
+        img_src = self.proj / "docs" / "diagram.png"
+        img_src.parent.mkdir(parents=True)
+        img_bytes = b"\x89PNG\r\n\x1a\nDIAGRAM_BYTES"
+        img_src.write_bytes(img_bytes)
+        unconf_pub = self.run_alp(["publish", str(img_src)])
+        self.assertNotEqual(unconf_pub.returncode, 0)
+        self.assertIn("git alp auth", unconf_pub.stderr)
+
+        # 2. `git alp auth --provider s3` creates real S3 remote in isolated RCLONE_CONFIG
+        s3_auth = self.run_alp([
+            "auth",
+            "--provider", "s3",
+            "--s3-provider", "Cloudflare",
+            "--endpoint", "https://r2.example.invalid",
+            "--access-key", "AKIA_EXAMPLE_123",
+            "--secret-key", "SECRET_EXAMPLE_456",
+            "--bucket", "alp-media-bucket",
+            "--github-user", "sara-designer",
+            "--skip-test",
+        ])
+        self.assertEqual(s3_auth.returncode, 0, s3_auth.stderr)
+        dump = subprocess.run(
+            ["rclone", "config", "dump"],
+            env=self.env, capture_output=True, text=True, check=True,
+        )
+        dumped_cfg = json.loads(dump.stdout)
+        self.assertIn("alp-s3", dumped_cfg)
+        self.assertEqual(dumped_cfg["alp-s3"]["type"], "s3")
+        self.assertEqual(dumped_cfg["alp-s3"]["provider"], "Cloudflare")
+        self.assertEqual(dumped_cfg["alp-s3"]["endpoint"], "https://r2.example.invalid")
+        self.assertEqual(stat.S_IMODE((self.alp_home / "config").stat().st_mode), 0o600)
+
+        # 3. `git alp auth --provider local` runs real connection smoke test end-to-end
+        local_auth = self.run_alp([
+            "auth",
+            "--provider", "local",
+            "--remote", str(self.personal_remote),
+            "--github-user", "@sara-designer",
+        ])
+        self.assertEqual(local_auth.returncode, 0, local_auth.stderr)
+        self.assertIn("smoke test PASSED", local_auth.stdout)
+        self.assertEqual(list(self.personal_remote.glob(".alp-smoke-test-*")), [])
+
+        st_res = self.run_alp(["auth", "status", "--test"])
+        self.assertEqual(st_res.returncode, 0, st_res.stderr)
+        self.assertIn("Connected", st_res.stdout)
+        self.assertIn("smoke test PASSED", st_res.stdout)
+
+        # 4. `git alp publish` uploads media, records SHA-256 in design-log/, prints Markdown
+        pub_res = self.run_alp([
+            "publish", str(img_src), "--name", "arch-diagram", "-m", "Architecture diagram"
+        ])
+        self.assertEqual(pub_res.returncode, 0, pub_res.stderr)
+        self.assertIn("Direct URL:", pub_res.stdout)
+        self.assertIn("![arch-diagram](file://", pub_res.stdout)
+        pub_log = self.proj / "design-log" / "media" / "arch-diagram.png.log"
+        self.assertTrue(pub_log.is_file())
+        self.assertIn(sha256_bytes(img_bytes), pub_log.read_text(encoding="utf-8"))
+
+        # 5. `git alp auth logout --purge-remote` clears credentials and deletes alp-s3 remote
+        lo_res = self.run_alp(["auth", "logout", "--purge-remote"])
+        self.assertEqual(lo_res.returncode, 0, lo_res.stderr)
+        st_after = self.run_alp(["auth", "status"])
+        self.assertEqual(st_after.returncode, 0)
+        self.assertIn("Not Configured", st_after.stdout)
+        dump_after = json.loads(
+            subprocess.run(
+                ["rclone", "config", "dump"],
+                env=self.env, capture_output=True, text=True, check=True,
+            ).stdout
+        )
+        self.assertNotIn("alp-s3", dump_after)
 
 
 if __name__ == "__main__":

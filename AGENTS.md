@@ -17,8 +17,9 @@
 2. **Mandatory Security Controls:**
    - **SHA-256 Verification & Purge-on-Mismatch:** Every download path (`fetch`, `sync`, `update`, GUI endpoints, and `.github/workflows/alp-pipeline.yml`) MUST verify `SHA-256` against the ledger and **immediately delete** any mismatched file.
    - **Path Traversal Prevention:** Always validate relative paths (`TARGET_RAW_PATH`, `TARGET_EXPORT_PATH`, `DESIGN_LOG_DIR`, GUI inputs) through `validate_safe_rel_path` to block `..`, absolute paths, backslashes, drive prefixes, and escaping symlinks.
-   - **Credential Isolation:** Never store tokens or secrets inside `.alpconfig` or `design-log/`. Personal credentials belong strictly in `~/.alp/config` (`0700` directory, `0600` file mode) and must always be masked in CLI/API outputs.
+   - **Credential Isolation:** Never store tokens or secrets inside `.alpconfig` or `design-log/`. Personal credentials belong strictly in `~/.alp/config` (`0700` directory, `0600` file mode) or `rclone`'s user config (managed via `git alp auth`), and secrets must always be masked in CLI/API outputs.
    - **No Shell Injection:** Always invoke `git` and `rclone` with argument lists (`shell=False`).
+   - **Zero-Friction Guidance:** If `push`, `publish`, or `sync` fails due to unconfigured storage, preserve clear guidance directing users/agents to `git alp auth` (and interactive prompt fallback on TTY).
 
 3. **`.log` Format & Pipeline Compatibility:**
    - Preserve exact header keys (`TARGET_RAW_PATH`, `TARGET_EXPORT_PATH`, `LAST_APPROVER`) and reverse-chronological `[VERSION: N]` fields (`DATE`, `AUTHOR`, `RAW_SHA256`, `EXPORT_SHA256`, `RAW_URL`, `EXPORT_URL`, `NOTE`).

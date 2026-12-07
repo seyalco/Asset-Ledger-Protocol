@@ -19,7 +19,8 @@ git alp gui
 2. **Fetch the Latest Raw File:** Click **Fetch Raw**. ALP downloads the raw editable file into `Downloaded_Assets/` and shows a green **SHA-256 Verified** confirmation banner.
 3. **Edit & Export:** Modify the file in your design tool and export your lightweight preview/build file (for example, `.png`).
 4. **Push New Version:** Click **+ Push Version**, select your raw file (and optional export file), write a concise `NOTE`, and click **Compute SHA-256 & Push Version**. Watch the **Live Audit Drawer** at the bottom to see the exact `git alp push` execution.
-5. **Open a Pull Request:** Commit the updated `.log` file under `design-log/` and open a PR on GitHub.
+5. **Quick Publish Media:** Need an image URL for docs or Markdown? Click **+ Publish Media**, drag-and-drop your image, and copy the generated `![name](direct_url)` snippet.
+6. **Open a Pull Request:** Commit the updated `.log` file under `design-log/` and open a PR on GitHub.
 
 ---
 
@@ -52,7 +53,17 @@ What happens automatically:
 - Uploads to your personal staging remote using credentials from `~/.alp/config`.
 - Inserts a new `[VERSION: N]` block at the top of `design-log/characters/hero.kra.log` with your `@handle` and UTC timestamp.
 
-### 3. Commit & Earn Proof of Work
+### 3. Quick Media Publish (`publish`)
+
+Publishing an image or diagram directly for Markdown, `README.md`, or Astro docs:
+
+```bash
+git alp publish docs/diagram.png --name arch-diagram --note "Protocol flow diagram"
+```
+
+ALP uploads the file, records its `SHA-256` inside `design-log/media/arch-diagram.png.log`, and prints both the Direct URL and ready-to-paste `![arch-diagram](...)` Markdown tag.
+
+### 4. Commit & Earn Proof of Work
 
 ```bash
 git add design-log/characters/hero.kra.log
