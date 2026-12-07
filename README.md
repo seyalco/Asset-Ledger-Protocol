@@ -1,5 +1,12 @@
 # Asset Ledger Protocol (`git-alp`)
 
+[![Release](https://img.shields.io/github/v/release/seyalco/Asset-Ledger-Protocol?style=flat-square&color=6366f1)](https://github.com/seyalco/Asset-Ledger-Protocol/releases/latest)
+[![License](https://img.shields.io/github/license/seyalco/Asset-Ledger-Protocol?style=flat-square)](LICENSE.md)
+[![Release Workflow](https://github.com/seyalco/Asset-Ledger-Protocol/actions/workflows/release.yml/badge.svg)](https://github.com/seyalco/Asset-Ledger-Protocol/actions/workflows/release.yml)
+[![Docs Workflow](https://github.com/seyalco/Asset-Ledger-Protocol/actions/workflows/deploy-docs.yml/badge.svg)](https://github.com/seyalco/Asset-Ledger-Protocol/actions/workflows/deploy-docs.yml)
+[![Docs Website](https://img.shields.io/badge/docs-GitHub%20Pages-0ea5e9?style=flat-square)](https://seyalco.github.io/Asset-Ledger-Protocol/)
+[![Discussions](https://img.shields.io/github/discussions/seyalco/Asset-Ledger-Protocol?style=flat-square)](https://github.com/seyalco/Asset-Ledger-Protocol/discussions)
+
 > **Versioned binary assets, provable designer ownership. Zero Git LFS bloat.**
 
 **Official Documentation:** [https://seyalco.github.io/Asset-Ledger-Protocol/](https://seyalco.github.io/Asset-Ledger-Protocol/)
