@@ -161,6 +161,8 @@ git alp gui --port 8765 --host 127.0.0.1 --no-browser
 ## Documentation & Examples
 
 - **Protocol Specification:** [SPEC.md](SPEC.md)
+- **Architecture & ADRs:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- **Agent Guidelines:** [AGENTS.md](AGENTS.md)
 - **CLI Implementation:** [bin/git-alp](bin/git-alp)
 - **GitHub Actions Workflow:** [.github/workflows/alp-pipeline.yml](.github/workflows/alp-pipeline.yml)
 - **Example Ledgers:** [examples/design-log/](examples/design-log/)
